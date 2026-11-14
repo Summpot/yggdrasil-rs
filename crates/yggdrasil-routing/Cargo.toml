@@ -15,6 +15,5 @@ yggdrasil-address.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 dashmap.workspace = true
-bloomfilter.workspace = true
 tracing.workspace = true
 rand.workspace = true

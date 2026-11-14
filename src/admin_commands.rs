@@ -65,9 +65,12 @@ pub fn ctl_get_self(endpoint: &str, json: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn ctl_get_peers(endpoint: &str, json: bool) -> Result<()> {
+pub fn ctl_get_peers(endpoint: &str, json: bool, sort: Option<&str>) -> Result<()> {
     let client = AdminClient::new(endpoint);
-    let response = client.request("getPeers", None)?;
+    let args = sort
+        .filter(|s| !s.is_empty())
+        .map(|s| serde_json::json!({ "sort": s }));
+    let response = client.request("getPeers", args)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&response.response)?);
@@ -223,6 +226,30 @@ pub fn ctl_get_tun(endpoint: &str, json: bool) -> Result<()> {
         }
 
         println!("{}", table);
+    }
+
+    Ok(())
+}
+
+pub fn ctl_get_node_info(endpoint: &str, key: Option<&str>, json: bool) -> Result<()> {
+    let client = AdminClient::new(endpoint);
+    let args = match key {
+        Some(k) if !k.is_empty() => Some(serde_json::json!({ "key": k })),
+        _ => None,
+    };
+    let response = client.request("getNodeInfo", args)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&response.response)?);
+        return Ok(());
+    }
+
+    if let Some(data) = response.response {
+        if let Some(local) = data.get("self") {
+            println!("{}", serde_json::to_string_pretty(local)?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&data)?);
+        }
     }
 
     Ok(())

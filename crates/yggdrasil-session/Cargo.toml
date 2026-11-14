@@ -12,6 +12,7 @@ yggdrasil-types.workspace = true
 yggdrasil-wire.workspace = true
 yggdrasil-crypto.workspace = true
 ed25519-dalek.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 parking_lot.workspace = true
 dashmap.workspace = true

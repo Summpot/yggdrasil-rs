@@ -232,16 +232,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bloomfilter"
-version = "3.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f6d7f06817e48ea4e17532fa61bc4e8b9a101437f0623f69d2ea54284f3a817"
-dependencies = [
- "getrandom 0.2.16",
- "siphasher",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3509,10 +3499,13 @@ dependencies = [
  "futures",
  "hex",
  "http",
+ "libc",
  "parking_lot",
+ "pin-project-lite",
  "quinn",
  "rcgen",
  "rustls",
+ "socket2",
  "thiserror 2.0.17",
  "time",
  "tokio",
@@ -3520,6 +3513,7 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
+ "url",
  "yggdrasil-address",
  "yggdrasil-crypto",
  "yggdrasil-multicast",
@@ -3552,7 +3546,6 @@ dependencies = [
 name = "yggdrasil-routing"
 version = "0.1.0"
 dependencies = [
- "bloomfilter",
  "dashmap",
  "parking_lot",
  "rand",
@@ -3572,6 +3565,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "parking_lot",
+ "sha2",
  "tokio",
  "tracing",
  "yggdrasil-crypto",
@@ -3597,6 +3591,7 @@ dependencies = [
 name = "yggdrasil-types"
 version = "0.1.0"
 dependencies = [
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",

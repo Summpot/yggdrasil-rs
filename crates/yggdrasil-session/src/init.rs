@@ -35,7 +35,40 @@ fn next_session_seq() -> u64 {
     }
 }
 
-use crate::{SESSION_ACK_SIZE, SESSION_INIT_SIZE};
+use crate::{GroupAuth, SESSION_ACK_SIZE, SESSION_INIT_SIZE};
+
+fn sign_session_bytes(from: &SecretKey, sig_bytes: &[u8], auth: &GroupAuth) -> Result<[u8; 64], WireError> {
+    let seed: [u8; 32] = from.as_bytes()[..32]
+        .try_into()
+        .map_err(|_| WireError::InvalidData)?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    use ed25519_dalek::Signer;
+    let sig = if auth.preimage().is_empty() {
+        signing_key.sign(sig_bytes)
+    } else {
+        let mut signed = Vec::with_capacity(auth.preimage().len() + sig_bytes.len());
+        signed.extend_from_slice(auth.preimage());
+        signed.extend_from_slice(sig_bytes);
+        signing_key.sign(&signed)
+    };
+    Ok(sig.to_bytes())
+}
+
+fn verify_session_bytes(from: &PublicKey, sig_bytes: &[u8], sig: &ed25519_dalek::Signature, auth: &GroupAuth) -> Option<()> {
+    if !from.is_valid() {
+        return None;
+    }
+    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(from.as_bytes()).ok()?;
+    use ed25519_dalek::Verifier;
+    if auth.preimage().is_empty() {
+        verifying_key.verify(sig_bytes, sig).ok()
+    } else {
+        let mut signed = Vec::with_capacity(auth.preimage().len() + sig_bytes.len());
+        signed.extend_from_slice(auth.preimage());
+        signed.extend_from_slice(sig_bytes);
+        verifying_key.verify(&signed, sig).ok()
+    }
+}
 
 /// Session initialization message.
 #[derive(Debug, Clone)]
@@ -62,7 +95,12 @@ impl SessionInit {
     }
 
     /// Encrypt the session init message.
-    pub fn encrypt(&self, from: &SecretKey, to: &PublicKey) -> Result<Vec<u8>, WireError> {
+    pub fn encrypt(
+        &self,
+        from: &SecretKey,
+        to: &PublicKey,
+        auth: &GroupAuth,
+    ) -> Result<Vec<u8>, WireError> {
         tracing::debug!(
             to = %hex::encode(&to.as_bytes()[..8]),
             key_seq = self.key_seq,
@@ -84,17 +122,11 @@ impl SessionInit {
         sig_bytes.extend_from_slice(&self.key_seq.to_be_bytes());
         sig_bytes.extend_from_slice(&self.seq.to_be_bytes());
 
-        // Sign using the seed (first 32 bytes of the 64-byte private key)
-        let seed: [u8; 32] = from.as_bytes()[..32]
-            .try_into()
-            .map_err(|_| WireError::InvalidData)?;
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-        use ed25519_dalek::Signer;
-        let sig = signing_key.sign(&sig_bytes);
+        let sig = sign_session_bytes(from, &sig_bytes, auth)?;
 
         // Build payload (signature + rest of sig_bytes excluding from_pub)
         let mut payload = Vec::with_capacity(64 + 32 + 32 + 8 + 8);
-        payload.extend_from_slice(&sig.to_bytes());
+        payload.extend_from_slice(&sig);
         payload.extend_from_slice(&sig_bytes[32..]); // Skip from_pub
 
         // Encrypt with precomputed shared secret
@@ -117,7 +149,12 @@ impl SessionInit {
     }
 
     /// Decrypt a session init message.
-    pub fn decrypt(priv_key: &BoxPriv, from: &PublicKey, data: &[u8]) -> Option<Self> {
+    pub fn decrypt(
+        priv_key: &BoxPriv,
+        from: &PublicKey,
+        data: &[u8],
+        auth: &GroupAuth,
+    ) -> Option<Self> {
         tracing::debug!(
             from = %hex::encode(&from.as_bytes()[..8]),
             data_len = data.len(),
@@ -162,9 +199,7 @@ impl SessionInit {
         sig_bytes_full.extend_from_slice(from_box.as_bytes());
         sig_bytes_full.extend_from_slice(&payload[64..]); // rest of payload
 
-        let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(from.as_bytes()).ok()?;
-        use ed25519_dalek::Verifier;
-        verifying_key.verify(&sig_bytes_full, &sig).ok()?;
+        verify_session_bytes(from, &sig_bytes_full, &sig, auth)?;
 
         tracing::info!(
             from = %hex::encode(&from.as_bytes()[..8]),
@@ -198,12 +233,17 @@ impl SessionAck {
     }
 
     /// Encrypt the session ack message.
-    pub fn encrypt(&self, from: &SecretKey, to: &PublicKey) -> Result<Vec<u8>, WireError> {
+    pub fn encrypt(
+        &self,
+        from: &SecretKey,
+        to: &PublicKey,
+        auth: &GroupAuth,
+    ) -> Result<Vec<u8>, WireError> {
         tracing::debug!(
             to = %hex::encode(&to.as_bytes()[..8]),
             "Session Ack: Encrypting Ack message"
         );
-        let mut data = self.inner.encrypt(from, to)?;
+        let mut data = self.inner.encrypt(from, to, auth)?;
         data[0] = 2; // sessionTypeAck
         tracing::debug!(
             to = %hex::encode(&to.as_bytes()[..8]),
@@ -214,7 +254,12 @@ impl SessionAck {
     }
 
     /// Decrypt a session ack message.
-    pub fn decrypt(priv_key: &BoxPriv, from: &PublicKey, data: &[u8]) -> Option<Self> {
+    pub fn decrypt(
+        priv_key: &BoxPriv,
+        from: &PublicKey,
+        data: &[u8],
+        auth: &GroupAuth,
+    ) -> Option<Self> {
         tracing::debug!(
             from = %hex::encode(&from.as_bytes()[..8]),
             data_len = data.len(),
@@ -238,6 +283,52 @@ impl SessionAck {
         let mut init_data = data.to_vec();
         init_data[0] = 1;
 
-        SessionInit::decrypt(priv_key, from, &init_data).map(|init| Self { inner: init })
+        SessionInit::decrypt(priv_key, from, &init_data, auth).map(|init| Self { inner: init })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yggdrasil_types::PrivateKey;
+
+    fn roundtrip(sender_password: &str, receiver_password: &str) -> bool {
+        let sender = PrivateKey::generate();
+        let receiver = PrivateKey::generate();
+        let receiver_box = yggdrasil_crypto::conversion::ed_to_curve25519_secret(&receiver);
+        let (current, _) = box_crypto::generate_keypair();
+        let (next, _) = box_crypto::generate_keypair();
+        let init = SessionInit::new(&current, &next, 1);
+        let data = init
+            .encrypt(
+                &sender,
+                &receiver.public_key(),
+                &GroupAuth::new(sender_password),
+            )
+            .unwrap();
+        SessionInit::decrypt(
+            &receiver_box,
+            &sender.public_key(),
+            &data,
+            &GroupAuth::new(receiver_password),
+        )
+        .is_some()
+    }
+
+    #[test]
+    fn session_init_without_password() {
+        assert!(roundtrip("", ""));
+    }
+
+    #[test]
+    fn session_init_same_group_password() {
+        assert!(roundtrip("shared-password", "shared-password"));
+    }
+
+    #[test]
+    fn session_init_rejects_mismatched_group_password() {
+        assert!(!roundtrip("shared-password", "wrong-password"));
+        assert!(!roundtrip("shared-password", ""));
+        assert!(!roundtrip("", "shared-password"));
     }
 }

@@ -71,11 +71,15 @@ impl QuicLink {
             .map(|ip| SocketAddr::new(ip, 0))
             .unwrap_or_else(|| SocketAddr::new([0, 0, 0, 0].into(), 0));
 
-        // Accept an incoming bidirectional stream
-        let (send_stream, recv_stream) = connection
-            .accept_bi()
-            .await
-            .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {}", e)))?;
+        // Accept an incoming bidirectional stream. Close connections that do
+        // not open a stream within 5 seconds so the listener is not blocked.
+        let (send_stream, recv_stream) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            connection.accept_bi(),
+        )
+        .await
+        .map_err(|_| LinkError::Timeout)?
+        .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {}", e)))?;
 
         Ok(Self {
             info: LinkInfo {
@@ -199,6 +203,19 @@ impl Default for QuicConfig {
     }
 }
 
+fn quic_transport_config() -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(1u32.into());
+    transport.max_concurrent_uni_streams(0u32.into());
+    transport.max_idle_timeout(Some(
+        std::time::Duration::from_secs(60)
+            .try_into()
+            .expect("60s is a valid QUIC idle timeout"),
+    ));
+    transport.keep_alive_interval(Some(std::time::Duration::from_secs(20)));
+    Arc::new(transport)
+}
+
 /// Create a QUIC endpoint for client connections.
 pub fn create_client_endpoint(bind_addr: SocketAddr) -> Result<Endpoint, LinkError> {
     let mut endpoint = Endpoint::client(bind_addr)?;
@@ -209,10 +226,11 @@ pub fn create_client_endpoint(bind_addr: SocketAddr) -> Result<Endpoint, LinkErr
         .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
         .with_no_client_auth();
 
-    let client_config = quinn::ClientConfig::new(Arc::new(
+    let mut client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
             .map_err(|e| LinkError::Tls(e.to_string()))?,
     ));
+    client_config.transport_config(quic_transport_config());
     endpoint.set_default_client_config(client_config);
 
     Ok(endpoint)
@@ -229,10 +247,11 @@ pub fn create_server_endpoint(
         .with_single_cert(vec![cert], key)
         .map_err(|e| LinkError::Tls(e.to_string()))?;
 
-    let server_config = quinn::ServerConfig::with_crypto(Arc::new(
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
             .map_err(|e| LinkError::Tls(e.to_string()))?,
     ));
+    server_config.transport_config(quic_transport_config());
 
     let endpoint = Endpoint::server(server_config, bind_addr)?;
     Ok(endpoint)

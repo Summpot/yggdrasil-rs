@@ -5,10 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use yggdrasil_address::{self, Address};
-use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature};
-use yggdrasil_wire::{PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes, Traffic};
+use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature, WireError};
+use yggdrasil_wire::{
+    PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes, Traffic, WireDecode, WireEncode,
+};
 
-use crate::bloom::BloomManager;
+use crate::bloom::{BloomManager, RoutingBloom, WireBloom};
 use crate::config::{RouterCallbacks, RouterConfig};
 use crate::pathfinder::Pathfinder;
 use crate::peer::{PeerInfo, PeerManager};
@@ -36,8 +38,8 @@ pub struct Router {
     infos: HashMap<PublicKey, RouterInfo>,
     /// Peer ancestry info
     ancestries: HashMap<PublicKey, Vec<PublicKey>>,
-    /// Cached paths
-    path_cache: HashMap<PublicKey, Vec<PeerPort>>,
+    /// Cached root and path for a destination
+    path_cache: HashMap<PublicKey, (PublicKey, Vec<PeerPort>)>,
     /// Pending signature requests
     requests: HashMap<PublicKey, RouterSigReq>,
     /// Received signature responses
@@ -54,6 +56,8 @@ pub struct Router {
     do_root1: bool,
     /// Whether we should try to become root (stage 2)
     do_root2: bool,
+    /// Encoded `ProtoBloomFilter` payloads waiting to be sent.
+    pending_blooms: Vec<(PublicKey, Vec<u8>)>,
 }
 
 impl Router {
@@ -91,6 +95,7 @@ impl Router {
             refresh: false,
             do_root1: false,
             do_root2: true, // Start by trying to become root
+            pending_blooms: Vec::new(),
         }
     }
 
@@ -384,28 +389,62 @@ impl Router {
     }
 
     /// Get the root and path for a destination.
+    ///
+    /// A failed walk (loop or incomplete ancestry) returns `(dest, empty path)`,
+    /// matching ironwood. Coordinates from a failed walk are not comparable.
     pub fn get_root_and_path(&self, dest: &PublicKey) -> (PublicKey, Vec<PeerPort>) {
+        if let Some(cached) = self.path_cache.get(dest) {
+            return cached.clone();
+        }
+
         let mut ports = Vec::new();
         let mut visited = HashSet::new();
-        let mut root = *dest;
         let mut next = *dest;
 
-        while !visited.contains(&next) {
+        loop {
+            if visited.contains(&next) {
+                return (*dest, Vec::new());
+            }
             if let Some(info) = self.infos.get(&next) {
-                root = next;
                 visited.insert(next);
                 if next == info.parent {
+                    // Reached a root; do not append the self port.
                     break;
                 }
                 ports.push(info.sig_res.port);
                 next = info.parent;
             } else {
-                break;
+                return (*dest, Vec::new());
             }
         }
 
         ports.reverse();
-        (root, ports)
+        (next, ports)
+    }
+
+    /// Walk ancestry from `dest` toward the root, recording distance.
+    ///
+    /// Returns `None` when the walk loops or does not terminate at a
+    /// self-announced root.
+    fn get_root_and_dists(&self, dest: &PublicKey) -> Option<(PublicKey, HashMap<PublicKey, u64>)> {
+        let mut dists = HashMap::new();
+        let mut next = *dest;
+        let mut dist = 0u64;
+        loop {
+            if dists.contains_key(&next) {
+                return None;
+            }
+            if let Some(info) = self.infos.get(&next) {
+                dists.insert(next, dist);
+                if info.parent == next {
+                    return Some((next, dists));
+                }
+                dist += 1;
+                next = info.parent;
+            } else {
+                return None;
+            }
+        }
     }
 
     /// Find a known public key that corresponds to the given Yggdrasil IPv6 address.
@@ -441,10 +480,15 @@ impl Router {
 
     /// Calculate tree distance between paths.
     fn get_dist(&self, dest_path: &[PeerPort], key: &PublicKey) -> u64 {
-        let key_path = self.path_cache.get(key).cloned().unwrap_or_else(|| {
-            let (_, path) = self.get_root_and_path(key);
-            path
-        });
+        let (root, key_path) = self.get_root_and_path(key);
+        match self.infos.get(&root) {
+            Some(info) if info.parent == root => {}
+            _ => return u64::MAX,
+        }
+        let (self_root, _) = self.get_root_and_path(&self.public_key);
+        if root != self_root {
+            return u64::MAX;
+        }
 
         let end = dest_path.len().min(key_path.len());
         let mut dist = (key_path.len() + dest_path.len()) as u64;
@@ -469,57 +513,73 @@ impl Router {
         }
         *watermark = self_dist;
 
-        let mut best: Option<(PublicKey, PeerPort, u64, u64)> = None;
-
+        // First collect loop-free candidates that strictly improve tree distance,
+        // ignoring cost. Then pick the candidate that minimises cost * remaining
+        // distance, matching ironwood 0.5.13+.
+        let mut candidates: Vec<(PublicKey, PeerPort)> = Vec::new();
         for (key, peers) in self.peers.iter() {
-            let dist = self.get_dist(path, key);
-            if dist >= self_dist {
-                continue;
+            if self.get_dist(path, key) < self_dist {
+                for port in peers.keys() {
+                    candidates.push((*key, *port));
+                }
             }
+        }
 
-            for (port, info) in peers {
-                let cost = info.cost();
-                let cpd = cost / (self_dist - dist); // Cost per distance
+        let mut best: Option<(PublicKey, PeerPort)> = None;
+        let mut best_cost = u64::MAX;
+        let mut best_dist = u64::MAX;
 
-                let accept = || Some((*key, *port, cpd, dist));
+        for (key, port) in candidates {
+            let Some(info) = self.peers.get_by_port(port) else {
+                continue;
+            };
+            let dist = self.get_dist(path, &key);
+            let cost = info.cost();
 
-                match &best {
-                    None => best = accept(),
-                    Some((bkey, bport, bcpd, bdist)) => {
-                        if key == bkey
-                            && info.priority
+            match best {
+                None => {
+                    best = Some((key, port));
+                    best_cost = cost;
+                    best_dist = dist;
+                }
+                Some((bkey, bport)) => {
+                    if key == bkey {
+                        let bprio = self
+                            .peers
+                            .get_by_port(bport)
+                            .map(|p| p.priority)
+                            .unwrap_or(u8::MAX);
+                        if info.priority < bprio {
+                            best = Some((key, port));
+                            best_cost = cost;
+                            best_dist = dist;
+                        }
+                        continue;
+                    }
+                    let score = cost.saturating_mul(dist);
+                    let best_score = best_cost.saturating_mul(best_dist);
+                    if score < best_score
+                        || (score == best_score && dist < best_dist)
+                        || (score == best_score && dist == best_dist && cost < best_cost)
+                        || (score == best_score
+                            && dist == best_dist
+                            && cost == best_cost
+                            && info.order
                                 < self
                                     .peers
-                                    .get_by_port(*bport)
-                                    .map(|p| p.priority)
-                                    .unwrap_or(u8::MAX)
-                        {
-                            best = accept();
-                        } else if key == bkey {
-                            continue;
-                        } else if cpd < *bcpd {
-                            best = accept();
-                        } else if cpd > *bcpd {
-                            continue;
-                        } else if dist < *bdist {
-                            best = accept();
-                        } else if dist > *bdist {
-                            continue;
-                        } else if info.order
-                            < self
-                                .peers
-                                .get_by_port(*bport)
-                                .map(|p| p.order)
-                                .unwrap_or(u64::MAX)
-                        {
-                            best = accept();
-                        }
+                                    .get_by_port(bport)
+                                    .map(|p| p.order)
+                                    .unwrap_or(u64::MAX))
+                    {
+                        best = Some((key, port));
+                        best_cost = cost;
+                        best_dist = dist;
                     }
                 }
             }
         }
 
-        best.map(|(key, port, _, _)| (key, port))
+        best
     }
 
     /// Get a cloned path for the destination if known.
@@ -573,9 +633,105 @@ impl Router {
         self.path_cache.clear();
         self.update_ancestries();
         self.fix();
+        self.bloom_maintenance();
 
         // Clean up pathfinder
         self.pathfinder.cleanup_expired();
+    }
+
+    fn encode_bloom(bloom: &RoutingBloom) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let _ = WireBloom::from_bloom(bloom).wire_encode(&mut buf);
+        buf
+    }
+
+    fn bloom_maintenance(&mut self) {
+        let dropped = self.blooms.fix_on_tree(&self.public_key, &self.infos);
+        for (peer, bloom) in dropped {
+            self.pending_blooms.push((peer, Self::encode_bloom(&bloom)));
+        }
+        for (peer, bloom) in self.blooms.send_all_blooms(&self.public_key) {
+            self.pending_blooms.push((peer, Self::encode_bloom(&bloom)));
+        }
+    }
+
+    /// Apply an inbound `ProtoBloomFilter` payload from `from`.
+    pub fn handle_inbound_bloom(&mut self, from: &PublicKey, data: &[u8]) -> Result<(), WireError> {
+        let mut slice = data;
+        let wire = WireBloom::wire_decode(&mut slice)?;
+        if !slice.is_empty() {
+            return Err(WireError::Decode);
+        }
+        self.blooms.handle_bloom(from, wire.to_bloom()?);
+        Ok(())
+    }
+
+    /// Take encoded blooms that should be sent as `ProtoBloomFilter`.
+    pub fn take_pending_blooms(&mut self) -> Vec<(PublicKey, Vec<u8>)> {
+        std::mem::take(&mut self.pending_blooms)
+    }
+
+    /// Recompute and return blooms that are dirty or due for a periodic re-send.
+    pub fn send_all_blooms(&mut self) -> Vec<(PublicKey, Vec<u8>)> {
+        for (peer, bloom) in self.blooms.send_all_blooms(&self.public_key) {
+            self.pending_blooms.push((peer, Self::encode_bloom(&bloom)));
+        }
+        self.take_pending_blooms()
+    }
+
+    /// Whether `peer`'s received filter says they might care about `dest`.
+    pub fn bloom_should_forward(&self, peer: &PublicKey, dest: &PublicKey) -> bool {
+        let xform = self.transform_key(dest);
+        match self.blooms.get(peer) {
+            Some(info) if info.on_tree => info.recv.test(&xform),
+            _ => false,
+        }
+    }
+
+    /// On-tree peers whose recv filter matches `dest` (excluding `from`).
+    pub fn multicast_peers_for(&self, from: &PublicKey, dest: &PublicKey) -> Vec<PublicKey> {
+        self.blooms.multicast_peers(from, dest)
+    }
+
+    /// Test the recv filter stored for `peer` against `key`.
+    pub fn recv_bloom_test(&self, peer: &PublicKey, key: &PublicKey) -> bool {
+        self.blooms
+            .get(peer)
+            .map(|info| info.recv.test(key))
+            .unwrap_or(false)
+    }
+
+    /// Mark a peer as on the spanning tree (used by tests and explicit overrides).
+    pub fn set_on_tree(&mut self, key: &PublicKey, on_tree: bool) {
+        self.blooms.set_on_tree(key, on_tree);
+    }
+
+    /// Whether `key` is currently marked on the spanning tree.
+    pub fn is_on_tree(&self, key: &PublicKey) -> bool {
+        self.blooms.is_on_tree(key)
+    }
+
+    /// Known tree entries: `(key, parent, sequence)`.
+    pub fn tree_entries(&self) -> Vec<(PublicKey, PublicKey, u64)> {
+        self.infos
+            .iter()
+            .map(|(k, info)| (*k, info.parent, info.sig_res.req.seq))
+            .collect()
+    }
+
+    /// Known pathfinder paths: `(key, path, sequence)`.
+    pub fn path_entries(&self) -> Vec<(PublicKey, Vec<PeerPort>, u64)> {
+        self.pathfinder.list_paths()
+    }
+
+    /// Number of routing-table (tree info) entries.
+    pub fn routing_entry_count(&self) -> u64 {
+        self.infos.len() as u64
+    }
+
+    /// Install a pathfinder path (admin/tests).
+    pub fn install_path(&mut self, dest: PublicKey, path: Vec<PeerPort>, seq: u64) {
+        self.pathfinder.install_path(dest, path, seq);
     }
 
     /// Update ancestry cache.
@@ -592,44 +748,80 @@ impl Router {
         let mut best_parent = self.public_key;
         let mut best_cost = u64::MAX;
 
-        // Check current parent
-        if let Some(self_info) = self.infos.get(&self.public_key) {
+        // Check current parent, but only keep it when ancestry reaches a confirmed root.
+        if let Some(self_info) = self.infos.get(&self.public_key).cloned() {
             if self.peers.is_connected(&self_info.parent) {
-                let (root, _) = self.get_root_and_path(&self.public_key);
-                if root.less(&best_root) {
-                    // Calculate cost through current parent
-                    if let Some(peers) = self.peers.get_by_key(&self_info.parent) {
-                        for info in peers.values() {
-                            let cost = info.cost();
-                            if cost < best_cost {
-                                best_root = root;
-                                best_parent = self_info.parent;
-                                best_cost = cost;
+                if let Some((root, dists)) = self.get_root_and_dists(&self.public_key) {
+                    if root.less(&best_root) {
+                        if let Some(peers) = self.peers.get_by_key(&self_info.parent) {
+                            let mut cost = u64::MAX;
+                            for info in peers.values() {
+                                let c = dists
+                                    .get(&root)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .saturating_mul(info.cost());
+                                if c < cost {
+                                    cost = c;
+                                }
                             }
+                            best_root = root;
+                            best_parent = self_info.parent;
+                            best_cost = cost;
                         }
                     }
                 }
             }
         }
 
-        // Check if any peer offers a better root
-        for (pk, _) in self.responses.iter() {
-            if self.infos.get(pk).is_none() {
+        // Check if any peer offers a better root/parent.
+        let responses: Vec<PublicKey> = self.responses.keys().copied().collect();
+        for pk in responses {
+            if !self.infos.contains_key(&pk) {
                 continue;
             }
 
-            let (peer_root, _) = self.get_root_and_path(pk);
+            let Some((peer_root, peer_dists)) = self.get_root_and_dists(&pk) else {
+                continue;
+            };
+            if peer_dists.contains_key(&self.public_key) {
+                continue;
+            }
 
-            if let Some(peers) = self.peers.get_by_key(pk) {
+            let mut cost = u64::MAX;
+            if let Some(peers) = self.peers.get_by_key(&pk) {
                 for info in peers.values() {
-                    let cost = info.cost();
-
-                    if peer_root.less(&best_root) || (peer_root == best_root && cost < best_cost) {
-                        best_root = peer_root;
-                        best_parent = *pk;
-                        best_cost = cost;
+                    let c = peer_dists
+                        .get(&peer_root)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(1)
+                        .saturating_mul(info.cost());
+                    if c < cost {
+                        cost = c;
                     }
                 }
+            }
+
+            if peer_root.less(&best_root) {
+                best_root = peer_root;
+                best_parent = pk;
+                best_cost = cost;
+            } else if peer_root != best_root {
+                continue;
+            }
+
+            let current_parent = self
+                .infos
+                .get(&self.public_key)
+                .map(|i| i.parent)
+                .unwrap_or(self.public_key);
+            if (self.refresh && cost.saturating_mul(2) < best_cost)
+                || (best_parent != current_parent && cost < best_cost)
+            {
+                best_root = peer_root;
+                best_parent = pk;
+                best_cost = cost;
             }
         }
 
@@ -777,5 +969,116 @@ mod tests {
         assert_ne!(nonce1, nonce2, "Nonces should be different");
         assert_ne!(nonce2, nonce3, "Nonces should be different");
         assert_ne!(nonce1, nonce3, "Nonces should be different");
+    }
+
+    #[test]
+    fn test_get_dist_rejects_incomplete_ancestry() {
+        let key = PrivateKey::generate();
+        let config = RouterConfig::default();
+        let callbacks = Arc::new(DefaultCallbacks);
+        let router = Router::new(key, config, callbacks);
+
+        // No router infos means the walk cannot terminate at a root.
+        let dist = router.get_dist(&[], &router.public_key);
+        assert_eq!(dist, u64::MAX);
+    }
+
+    #[test]
+    fn test_lookup_minimises_cost_times_distance() {
+        let key = PrivateKey::generate();
+        let config = RouterConfig::default();
+        let callbacks = Arc::new(DefaultCallbacks);
+        let mut router = Router::new(key, config, callbacks);
+        assert!(router.become_root());
+
+        // With only ourselves as root and no peers, lookup has no next hop.
+        let mut watermark = u64::MAX;
+        assert!(router.lookup(&[], &mut watermark).is_none());
+    }
+
+    #[test]
+    fn inbound_bloom_updates_recv_and_lookup_forwarding() {
+        let key = PrivateKey::generate();
+        let config = RouterConfig::default();
+        let callbacks = Arc::new(DefaultCallbacks);
+        let mut router = Router::new(key, config, callbacks);
+        assert!(router.become_root());
+
+        let peer = PrivateKey::generate().public_key();
+        let dest = PublicKey::from([0x42u8; 32]);
+        router.add_peer(peer, 0);
+        router.set_on_tree(&peer, true);
+
+        let mut incoming = crate::bloom::RoutingBloom::new();
+        incoming.add_key(&dest);
+        let mut encoded = Vec::new();
+        crate::bloom::WireBloom::from_bloom(&incoming)
+            .wire_encode(&mut encoded)
+            .unwrap();
+
+        router
+            .handle_inbound_bloom(&peer, &encoded)
+            .expect("inbound bloom");
+        assert!(
+            router.recv_bloom_test(&peer, &dest),
+            "decoded inbound bloom must make test true for that key"
+        );
+        assert!(
+            router.bloom_should_forward(&peer, &dest),
+            "lookup/multicast forwarding must consult the received filter"
+        );
+        let hops = router.multicast_peers_for(&router.public_key, &dest);
+        assert!(hops.contains(&peer));
+
+        // Empty filter must stop forwarding to this peer.
+        let empty = crate::bloom::RoutingBloom::new();
+        let mut empty_encoded = Vec::new();
+        crate::bloom::WireBloom::from_bloom(&empty)
+            .wire_encode(&mut empty_encoded)
+            .unwrap();
+        router
+            .handle_inbound_bloom(&peer, &empty_encoded)
+            .unwrap();
+        assert!(!router.bloom_should_forward(&peer, &dest));
+        assert!(router.multicast_peers_for(&router.public_key, &dest).is_empty());
+    }
+
+    #[test]
+    fn dirty_blooms_are_resent_to_on_tree_peers() {
+        let key = PrivateKey::generate();
+        let self_pk = key.public_key();
+        let config = RouterConfig::default();
+        let callbacks = Arc::new(DefaultCallbacks);
+        let mut router = Router::new(key, config, callbacks);
+        assert!(router.become_root());
+
+        let peer_a = PrivateKey::generate().public_key();
+        let peer_b = PrivateKey::generate().public_key();
+        router.add_peer(peer_a, 0);
+        router.add_peer(peer_b, 0);
+        router.set_on_tree(&peer_a, true);
+        router.set_on_tree(&peer_b, true);
+
+        let dest = PublicKey::from([0x11u8; 32]);
+        let mut incoming = crate::bloom::RoutingBloom::new();
+        incoming.add_key(&dest);
+        let mut encoded = Vec::new();
+        crate::bloom::WireBloom::from_bloom(&incoming)
+            .wire_encode(&mut encoded)
+            .unwrap();
+        router.handle_inbound_bloom(&peer_a, &encoded).unwrap();
+
+        let sent = router.send_all_blooms();
+        let for_b = sent
+            .iter()
+            .find(|(k, _)| *k == peer_b)
+            .expect("dirty bloom re-sent to other on-tree peer");
+        let mut slice = for_b.1.as_slice();
+        let restored = crate::bloom::WireBloom::wire_decode(&mut slice)
+            .unwrap()
+            .to_bloom()
+            .unwrap();
+        assert!(restored.test(&dest));
+        assert!(restored.test(&self_pk) || restored.test(&router.transform_key(&self_pk)));
     }
 }

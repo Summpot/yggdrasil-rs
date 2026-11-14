@@ -157,6 +157,21 @@ pub enum Commands {
         /// Output as JSON
         #[arg(short = 'j', long)]
         json: bool,
+
+        /// Sort by field: default, cost, or uptime
+        #[arg(short = 's', long)]
+        sort: Option<String>,
+    },
+
+    /// Request nodeinfo from this node or a remote public key
+    #[command(alias = "getnodeinfo")]
+    GetNodeInfo {
+        /// Remote public key (hex). Empty returns local nodeinfo.
+        key: Option<String>,
+
+        /// Output as JSON
+        #[arg(short = 'j', long)]
+        json: bool,
     },
 
     /// Get spanning tree

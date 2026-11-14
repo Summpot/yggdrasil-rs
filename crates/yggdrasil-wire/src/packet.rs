@@ -70,6 +70,10 @@ pub struct RouterSigRes {
 impl RouterSigRes {
     /// Check if this response is valid for the given node and parent.
     pub fn check(&self, node: &PublicKey, parent: &PublicKey) -> bool {
+        // Port 0 is only valid on a root self-announce.
+        if self.port == 0 && node != parent {
+            return false;
+        }
         let msg = self.bytes_for_sig(node, parent);
         parent.verify(&msg, &self.psig)
     }

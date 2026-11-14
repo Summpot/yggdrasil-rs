@@ -251,7 +251,11 @@ impl VersionMetadata {
                 META_PUBLIC_KEY if value.len() >= PUBLIC_KEY_SIZE => {
                     let mut key_bytes = [0u8; PUBLIC_KEY_SIZE];
                     key_bytes.copy_from_slice(&value[..PUBLIC_KEY_SIZE]);
-                    metadata.public_key = PublicKey::from(key_bytes);
+                    let key = PublicKey::from(key_bytes);
+                    if !key.is_valid() {
+                        return Err(HandshakeError::InvalidPublicKey);
+                    }
+                    metadata.public_key = key;
                 }
                 META_PRIORITY if !value.is_empty() => {
                     metadata.priority = value[0];

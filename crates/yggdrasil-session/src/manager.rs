@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use yggdrasil_crypto::box_crypto::{self, BoxPriv};
 use yggdrasil_types::{PublicKey, SecretKey, WireError};
 
-use crate::{SESSION_TIMEOUT, SessionBuffer, SessionInfo, SessionInit};
+use crate::{GroupAuth, SESSION_TIMEOUT, SessionBuffer, SessionInfo, SessionInit};
 
 /// Snapshot of an active session for introspection.
 #[derive(Debug, Clone)]
@@ -30,17 +30,26 @@ pub struct SessionManager {
     sessions: RwLock<HashMap<PublicKey, Arc<RwLock<SessionInfo>>>>,
     /// Pending session buffers.
     buffers: RwLock<HashMap<PublicKey, SessionBuffer>>,
+    /// Optional group password folded into handshake signatures.
+    group_auth: GroupAuth,
 }
 
 impl SessionManager {
-    /// Create a new session manager.
+    /// Create a new session manager with no group password.
     pub fn new(secret_ed: SecretKey) -> Self {
+        Self::with_group_password(secret_ed, "")
+    }
+
+    /// Create a session manager that only completes handshakes with peers
+    /// configured with the same group password.
+    pub fn with_group_password(secret_ed: SecretKey, password: &str) -> Self {
         let secret_box = yggdrasil_crypto::conversion::ed_to_curve25519_secret(&secret_ed);
         Self {
             secret_ed,
             secret_box,
             sessions: RwLock::new(HashMap::new()),
             buffers: RwLock::new(HashMap::new()),
+            group_auth: GroupAuth::new(password),
         }
     }
 
@@ -121,7 +130,9 @@ impl SessionManager {
             0 => HandleResult::Ignored, // Dummy
             1 => {
                 // Init
-                if let Some(init) = SessionInit::decrypt(&self.secret_box, from, data) {
+                if let Some(init) =
+                    SessionInit::decrypt(&self.secret_box, from, data, &self.group_auth)
+                {
                     tracing::debug!(
                         from = %hex::encode(&from.as_bytes()[..8]),
                         "Session: Init decrypted successfully"
@@ -137,7 +148,9 @@ impl SessionManager {
             }
             2 => {
                 // Ack
-                if let Some(ack) = crate::SessionAck::decrypt(&self.secret_box, from, data) {
+                if let Some(ack) =
+                    crate::SessionAck::decrypt(&self.secret_box, from, data, &self.group_auth)
+                {
                     tracing::debug!(
                         from = %hex::encode(&from.as_bytes()[..8]),
                         "Session: Ack decrypted successfully"
@@ -339,7 +352,7 @@ impl SessionManager {
     }
 
     pub fn encrypt_init(&self, dest: &PublicKey, init: &SessionInit) -> Result<Vec<u8>, WireError> {
-        init.encrypt(&self.secret_ed, dest)
+        init.encrypt(&self.secret_ed, dest, &self.group_auth)
     }
 
     /// Encrypt a session ack message.
@@ -348,7 +361,7 @@ impl SessionManager {
         dest: &PublicKey,
         ack: &crate::SessionAck,
     ) -> Result<Vec<u8>, WireError> {
-        ack.encrypt(&self.secret_ed, dest)
+        ack.encrypt(&self.secret_ed, dest, &self.group_auth)
     }
 
     /// Clean up expired sessions and buffers.

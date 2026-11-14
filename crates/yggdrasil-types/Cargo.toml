@@ -10,6 +10,7 @@ description = "Core types for the Yggdrasil network"
 [dependencies]
 ed25519-dalek.workspace = true
 x25519-dalek.workspace = true
+curve25519-dalek.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 serde = { workspace = true, optional = true }

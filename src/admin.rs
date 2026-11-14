@@ -169,37 +169,41 @@ pub mod responses {
     }
 
     #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
     pub struct GetSelfResponse {
         pub build_name: String,
         pub build_version: String,
-        #[serde(rename = "ipAddress")]
+        #[serde(rename = "address")]
         pub ip_address: String,
         pub subnet: String,
         pub routing_entries: u64,
+        #[serde(rename = "key")]
         pub public_key: String,
     }
 
     #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
     pub struct PeerEntry {
-        #[serde(rename = "URI")]
+        #[serde(default, rename = "remote")]
         pub uri: String,
         pub up: bool,
+        #[serde(default)]
         pub inbound: bool,
-        #[serde(rename = "ipAddress")]
+        #[serde(default, rename = "address")]
         pub ip_address: String,
+        #[serde(default, rename = "key")]
+        pub public_key: String,
+        #[serde(default)]
+        pub port: u64,
         #[serde(default)]
         pub uptime: f64,
         #[serde(default)]
         pub latency: u64,
-        #[serde(rename = "RXBytes", default)]
+        #[serde(default, rename = "bytes_recvd")]
         pub rx_bytes: u64,
-        #[serde(rename = "TXBytes", default)]
+        #[serde(default, rename = "bytes_sent")]
         pub tx_bytes: u64,
-        #[serde(rename = "RXRate", default)]
+        #[serde(default, rename = "rate_recvd")]
         pub rx_rate: u64,
-        #[serde(rename = "TXRate", default)]
+        #[serde(default, rename = "rate_sent")]
         pub tx_rate: u64,
         #[serde(default)]
         pub priority: u64,
@@ -217,10 +221,10 @@ pub mod responses {
     }
 
     #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
     pub struct TreeEntry {
+        #[serde(rename = "key")]
         pub public_key: String,
-        #[serde(rename = "ipAddress")]
+        #[serde(rename = "address")]
         pub ip_address: String,
         pub parent: String,
         pub sequence: u64,
@@ -232,10 +236,10 @@ pub mod responses {
     }
 
     #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
     pub struct PathEntry {
+        #[serde(rename = "key")]
         pub public_key: String,
-        #[serde(rename = "ipAddress")]
+        #[serde(rename = "address")]
         pub ip_address: String,
         pub path: Vec<u64>,
         pub sequence: u64,
@@ -247,15 +251,15 @@ pub mod responses {
     }
 
     #[derive(Debug, Deserialize)]
-    #[serde(rename_all = "camelCase")]
     pub struct SessionEntry {
+        #[serde(rename = "key")]
         pub public_key: String,
-        #[serde(rename = "ipAddress")]
+        #[serde(rename = "address")]
         pub ip_address: String,
         pub uptime: f64,
-        #[serde(rename = "RXBytes", default)]
+        #[serde(default, rename = "bytes_recvd")]
         pub rx_bytes: u64,
-        #[serde(rename = "TXBytes", default)]
+        #[serde(default, rename = "bytes_sent")]
         pub tx_bytes: u64,
     }
 
@@ -276,6 +280,7 @@ pub mod responses {
 
     #[derive(Debug, Deserialize)]
     pub struct GetMulticastInterfacesResponse {
+        #[serde(default, rename = "multicast_interfaces")]
         pub interfaces: Vec<MulticastInterface>,
     }
 
@@ -284,7 +289,7 @@ pub mod responses {
         pub enabled: bool,
         #[serde(default)]
         pub name: String,
-        #[serde(rename = "MTU", default)]
+        #[serde(default)]
         pub mtu: u64,
     }
 }

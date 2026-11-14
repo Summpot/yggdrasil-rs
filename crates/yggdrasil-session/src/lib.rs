@@ -4,11 +4,13 @@
 //! inspired protocol with NaCl box encryption.
 
 mod buffer;
+mod group;
 mod info;
 mod init;
 mod manager;
 
 pub use buffer::SessionBuffer;
+pub use group::GroupAuth;
 pub use info::SessionInfo;
 pub use init::{SessionAck, SessionInit};
 pub use manager::{HandleResult, SessionManager, SessionStats, WriteResult};

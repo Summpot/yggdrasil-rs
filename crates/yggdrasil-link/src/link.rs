@@ -78,4 +78,16 @@ pub enum LinkError {
     Protocol(String),
     #[error("TLS error: {0}")]
     Tls(String),
+    #[error("invalid priority value")]
+    PriorityInvalid,
+    #[error("invalid password supplied")]
+    PasswordInvalid,
+    #[error("max backoff duration invalid")]
+    MaxBackoffInvalid,
+    #[error("empty peering URI")]
+    EmptyUri,
+    #[error("node public key that does not match pinned keys")]
+    PinnedKey,
+    #[error("pinned public key is invalid")]
+    PinnedKeyInvalid,
 }

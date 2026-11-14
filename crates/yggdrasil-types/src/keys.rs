@@ -53,6 +53,26 @@ impl PublicKey {
         }
     }
 
+    /// Return true if this is a usable Ed25519 public key.
+    ///
+    /// Rejects non-canonical encodings, the identity point, and other
+    /// low-order points, matching ironwood `types.IsPublicKeyValid`.
+    pub fn is_valid(&self) -> bool {
+        use curve25519_dalek::edwards::CompressedEdwardsY;
+        use curve25519_dalek::traits::IsIdentity;
+
+        let compressed = CompressedEdwardsY(self.0);
+        match compressed.decompress() {
+            Some(point) => {
+                if point.compress().as_bytes() != &self.0 {
+                    return false;
+                }
+                !point.mul_by_cofactor().is_identity()
+            }
+            None => false,
+        }
+    }
+
     /// Check if this key is less than another key (lexicographic comparison).
     /// Used for deterministic ordering in the routing protocol.
     pub fn less(&self, other: &Self) -> bool {
@@ -427,5 +447,29 @@ mod tests {
         assert_eq!(addr.as_bytes(), public.as_bytes());
         assert_eq!(addr.to_public_key(), public);
         assert_eq!(addr.network(), "ed25519.PublicKey");
+    }
+
+    #[test]
+    fn test_generated_public_key_is_valid() {
+        let public = PrivateKey::generate().public_key();
+        assert!(public.is_valid());
+    }
+
+    #[test]
+    fn test_low_order_and_identity_keys_are_rejected() {
+        // Vectors from ironwood `types.TestIsPublicKeyValid`.
+        let invalid = [
+            "0200000000000000000000000000000000000000000000000000000000000000",
+            "0100000000000000000000000000000000000000000000000000000000000080",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "f0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+            "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        ];
+        for hex_key in invalid {
+            let bytes = hex::decode(hex_key).unwrap();
+            let key = PublicKey::from_bytes(&bytes).unwrap();
+            assert!(!key.is_valid(), "key {hex_key} should not be valid");
+        }
     }
 }

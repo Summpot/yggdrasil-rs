@@ -101,6 +101,13 @@ pub struct NodeConfig {
     #[serde(rename = "AllowedPublicKeys", default)]
     pub allowed_public_keys: Vec<String>,
 
+    /// Shared group password for session authentication.
+    ///
+    /// When set, session traffic can only be exchanged with nodes that
+    /// use the same password. Peering and forwarding are unaffected.
+    #[serde(rename = "GroupPassword", default, skip_serializing_if = "String::is_empty")]
+    pub group_password: String,
+
     /// Network interface name for TUN adapter.
     #[serde(rename = "IfName", default)]
     pub if_name: String,
@@ -148,6 +155,7 @@ impl NodeConfig {
             admin_listen: String::new(), // Match yggdrasil-go: AdminListen is empty in genconf
             multicast_interfaces: defaults.default_multicast_interfaces,
             allowed_public_keys: Vec::new(),
+            group_password: String::new(),
             if_name: defaults.default_if_name,
             if_mtu: defaults.default_if_mtu,
             log_lookups: false,
@@ -332,7 +340,8 @@ impl NodeConfig {
         output.push_str("  # by default. This does not affect outgoing peerings, nor does it\n");
         output.push_str("  # affect link-local peers discovered via multicast.\n");
         output.push_str("  # WARNING: THIS IS NOT A FIREWALL and DOES NOT limit who can reach\n");
-        output.push_str("  # open ports or services running on your machine!\n");
+        output.push_str("  # open ports or services running on your machine, for that see the\n");
+        output.push_str("  # GroupPassword option below.\n");
         output.push_str("  AllowedPublicKeys: [");
         if self.allowed_public_keys.is_empty() {
             output.push_str("]\n");
@@ -343,6 +352,30 @@ impl NodeConfig {
             }
             output.push_str("  ]\n");
         }
+
+        // GroupPassword
+        output.push_str(
+            "\n  # Traffic is only allowed to/from nodes with the same group password.\n",
+        );
+        output.push_str(
+            "  # If you want to form a private sub-network or ensure that other public\n",
+        );
+        output.push_str(
+            "  # users cannot connect to your machines, choose a strong group password\n",
+        );
+        output.push_str(
+            "  # and then configure the same password only with other group members.\n",
+        );
+        output.push_str(
+            "  # If left empty or not specified, public connectivity will be permitted.\n",
+        );
+        output.push_str(
+            "  # If specified, you WILL NOT be able to reach public services or hosts.\n",
+        );
+        output.push_str(
+            "  # This option DOES NOT affect peering connections or traffic routing.\n",
+        );
+        output.push_str(&format!("  GroupPassword: \"{}\"\n", self.group_password));
 
         // IfName
         output.push_str(
@@ -420,10 +453,25 @@ impl NodeConfig {
             self.private_key = Some(key_hex);
         }
 
-        // Ensure we have a private key
-        if self.private_key.is_none() {
-            let key = PrivateKey::generate();
-            self.private_key = Some(hex::encode(key.as_bytes()));
+        // Ensure we have a private key, and reject malformed keys at parse time.
+        match &self.private_key {
+            Some(hex_str) => {
+                let bytes = hex::decode(hex_str)
+                    .map_err(|e| ConfigError::InvalidKey(e.to_string()))?;
+                if !bytes.is_empty() && bytes.len() != 64 {
+                    return Err(ConfigError::InvalidKey(
+                        "invalid private key length".to_string(),
+                    ));
+                }
+                if bytes.is_empty() {
+                    let key = PrivateKey::generate();
+                    self.private_key = Some(hex::encode(key.as_bytes()));
+                }
+            }
+            None => {
+                let key = PrivateKey::generate();
+                self.private_key = Some(hex::encode(key.as_bytes()));
+            }
         }
 
         Ok(())
@@ -530,4 +578,25 @@ pub enum ConfigError {
     MissingKey,
     #[error("invalid private key: {0}")]
     InvalidKey(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_group_password_roundtrip() {
+        let mut cfg = NodeConfig::generate();
+        cfg.group_password = "secret".to_string();
+        let json = serde_json::to_vec(&cfg).unwrap();
+        let parsed = NodeConfig::from_json(&json).unwrap();
+        assert_eq!(parsed.group_password, "secret");
+    }
+
+    #[test]
+    fn test_invalid_private_key_length_rejected() {
+        let json = br#"{"PrivateKey":"abcd"}"#;
+        let err = NodeConfig::from_json(json).unwrap_err();
+        assert!(err.to_string().contains("invalid private key length"));
+    }
 }

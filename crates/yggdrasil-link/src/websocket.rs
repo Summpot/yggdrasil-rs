@@ -3,8 +3,11 @@
 //! Supports both plain WebSocket (ws://) and WebSocket Secure (wss://) protocols.
 //! This provides firewall-friendly connections and browser compatibility.
 
+use std::io::{self, Cursor};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use async_trait::async_trait;
@@ -33,13 +36,21 @@ impl WebSocketLink {
         config: LinkConfig,
     ) -> Result<Self, LinkError> {
         // Connect to the WebSocket server with ygg-ws subprotocol
-        let request = http::Request::builder()
+        let mut request = http::Request::builder()
             .uri(uri)
-            .header("Sec-WebSocket-Protocol", "ygg-ws")
-            .body(())
-            .map_err(|e| {
-                LinkError::Protocol(format!("failed to build WebSocket request: {}", e))
-            })?;
+            .header("Sec-WebSocket-Protocol", "ygg-ws");
+        if let Ok(parsed) = url::Url::parse(uri) {
+            if let Some(origin) = parsed
+                .query_pairs()
+                .find(|(k, _)| k == "origin")
+                .map(|(_, v)| v.into_owned())
+            {
+                request = request.header("Origin", origin);
+            }
+        }
+        let request = request.body(()).map_err(|e| {
+            LinkError::Protocol(format!("failed to build WebSocket request: {}", e))
+        })?;
 
         let (ws_stream, _response) = connect_async(request)
             .await
@@ -169,4 +180,176 @@ impl Link for WebSocketLink {
             .map_err(|e| LinkError::Protocol(format!("WebSocket close failed: {}", e)))?;
         Ok(())
     }
+}
+
+/// HTTP URI used for the WebSocket handshake. TLS is already applied for wss.
+fn ws_handshake_uri(uri: &str) -> String {
+    if let Some(rest) = uri.strip_prefix("wss://") {
+        format!("ws://{rest}")
+    } else {
+        uri.to_string()
+    }
+}
+
+/// Client handshake over an existing byte stream (TCP or TLS).
+pub async fn connect_ygg_websocket<S>(
+    stream: S,
+    uri: &str,
+    origin: Option<&str>,
+) -> Result<crate::stream::WsByteStream<S>, LinkError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let handshake_uri = ws_handshake_uri(uri);
+    let mut request = handshake_uri.into_client_request().map_err(|e| {
+        LinkError::Protocol(format!("failed to build WebSocket request: {e}"))
+    })?;
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        http::HeaderValue::from_static("ygg-ws"),
+    );
+    if let Some(origin) = origin {
+        let value = http::HeaderValue::from_str(origin)
+            .map_err(|e| LinkError::Protocol(format!("invalid Origin header: {e}")))?;
+        request.headers_mut().insert("Origin", value);
+    }
+
+    let (ws, _response) = tokio_tungstenite::client_async(request, stream)
+        .await
+        .map_err(|e| LinkError::Protocol(format!("WebSocket connection failed: {e}")))?;
+    Ok(crate::stream::WsByteStream::new(ws))
+}
+
+const HEALTH_RESPONSE: &[u8] =
+    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+
+fn is_health_request(head: &[u8]) -> bool {
+    let first = head.split(|&b| b == b'\n').next().unwrap_or(head);
+    let line = std::str::from_utf8(first).unwrap_or("").trim();
+    let path = line.split_whitespace().nth(1).unwrap_or("");
+    let path = path.split('?').next().unwrap_or(path);
+    path == "/health" || path == "/healthz"
+}
+
+async fn read_http_head<S>(stream: &mut S) -> Result<Vec<u8>, LinkError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while buf.len() < 8192 {
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(LinkError::Io)?;
+        buf.push(byte[0]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(buf);
+        }
+    }
+    Err(LinkError::Protocol("HTTP headers too large".to_string()))
+}
+
+/// Replay already-read HTTP bytes then continue on `inner`.
+pub struct PrefixedStream<S> {
+    prefix: Cursor<Vec<u8>>,
+    inner: S,
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if (this.prefix.position() as usize) < this.prefix.get_ref().len() {
+            Pin::new(&mut this.prefix).poll_read(cx, buf)
+        } else {
+            Pin::new(&mut this.inner).poll_read(cx, buf)
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Accept a ygg-ws WebSocket, or answer `GET /health` / `GET /healthz` with 200/OK.
+///
+/// Returns `Ok(None)` when a health request was served.
+pub async fn accept_ygg_websocket_or_health<S>(
+    mut stream: S,
+) -> Result<Option<crate::stream::WsByteStream<PrefixedStream<S>>>, LinkError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let head = read_http_head(&mut stream).await?;
+    if is_health_request(&head) {
+        stream.write_all(HEALTH_RESPONSE).await.map_err(LinkError::Io)?;
+        stream.flush().await.map_err(LinkError::Io)?;
+        return Ok(None);
+    }
+    let chained = PrefixedStream {
+        prefix: Cursor::new(head),
+        inner: stream,
+    };
+    accept_ygg_websocket(chained).await.map(Some)
+}
+
+/// Server handshake; requires the `ygg-ws` subprotocol.
+pub async fn accept_ygg_websocket<S>(
+    stream: S,
+) -> Result<crate::stream::WsByteStream<S>, LinkError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+
+    let callback = |req: &Request, mut response: Response| {
+        let has_ygg = req
+            .headers()
+            .get("Sec-WebSocket-Protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| {
+                s.split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("ygg-ws"))
+            })
+            .unwrap_or(false);
+        if !has_ygg {
+            let mut err = http::Response::new(Some(
+                "client must speak the ygg-ws subprotocol".to_string(),
+            ));
+            *err.status_mut() = http::StatusCode::BAD_REQUEST;
+            return Err(err);
+        }
+        response.headers_mut().insert(
+            "Sec-WebSocket-Protocol",
+            http::HeaderValue::from_static("ygg-ws"),
+        );
+        Ok(response)
+    };
+
+    let ws = tokio_tungstenite::accept_hdr_async(stream, callback)
+        .await
+        .map_err(|e| LinkError::Protocol(format!("WebSocket accept failed: {e}")))?;
+    Ok(crate::stream::WsByteStream::new(ws))
 }

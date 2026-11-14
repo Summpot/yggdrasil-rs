@@ -172,6 +172,19 @@ impl Pathfinder {
             .and_then(|info| if info.broken { None } else { Some(&info.path) })
     }
 
+    /// Snapshot of known paths: `(dest, path, sequence)`.
+    pub fn list_paths(&self) -> Vec<(PublicKey, Vec<PeerPort>, u64)> {
+        self.paths
+            .iter()
+            .map(|(k, info)| (*k, info.path.clone(), info.seq))
+            .collect()
+    }
+
+    /// Install a path entry.
+    pub fn install_path(&mut self, dest: PublicKey, path: Vec<PeerPort>, seq: u64) {
+        self.paths.insert(dest, PathInfo::new(path, seq));
+    }
+
     /// Check if we have a path to a destination.
     pub fn has_path(&self, dest: &PublicKey) -> bool {
         self.paths.contains_key(dest)

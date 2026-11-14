@@ -26,7 +26,13 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 blake2.workspace = true
 hex.workspace = true
+url.workspace = true
 rcgen.workspace = true
 time = { version = "0.3", features = ["std"] }
 tokio-tungstenite = { version = "0.28.0", features = ["native-tls"] }
 http = "1.4.0"
+pin-project-lite.workspace = true
+socket2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
