@@ -64,6 +64,10 @@ impl LinkMetrics {
         };
     }
 
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
     pub(crate) fn record_rtt(&self, rtt: Duration) {
         self.rtt_us.store(rtt.as_micros() as u64, Ordering::Relaxed);
     }

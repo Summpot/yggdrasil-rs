@@ -42,6 +42,7 @@ impl Links {
                 password,
                 outbound: true,
                 pins: &[],
+                retry: None,
             },
         )
         .await
@@ -58,7 +59,7 @@ impl Links {
     ) -> Result<PublicKey, LinkError> {
         let mut endpoint = PeerUri::parse(uri)?;
         endpoint.apply_defaults(priority, password);
-        self.dial(&endpoint, sintf, link_type).await
+        self.dial(&endpoint, sintf, link_type, None).await
     }
 
     pub(super) async fn dial(
@@ -66,6 +67,7 @@ impl Links {
         endpoint: &PeerUri,
         sintf: &str,
         link_type: LinkType,
+        retry: Option<tokio::task::Id>,
     ) -> Result<PublicKey, LinkError> {
         let protocol = endpoint.scheme()?;
         let options = &endpoint.options;
@@ -80,6 +82,7 @@ impl Links {
             priority: options.priority,
             password: &options.password,
             pins: &options.pinned_keys,
+            retry,
         };
         match protocol {
             "tcp" | "tls" | "socks" | "sockstls" => {

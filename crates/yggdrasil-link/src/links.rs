@@ -10,12 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
 mod admission;
@@ -23,6 +22,7 @@ mod dial;
 mod incoming;
 mod interface;
 pub use interface::{apply_source_interface, source_interface_bind_needed};
+mod retry;
 mod server;
 mod snapshot;
 mod uri;
@@ -33,7 +33,6 @@ use uri::PeerUri;
 pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
 
 use crate::LinkError;
-use crate::link::endpoint_for_log;
 use crate::peer_handler::{OutgoingPacket, PeerEvent};
 
 /// Link connection type.
@@ -90,15 +89,39 @@ struct LinkState {
     link_type: LinkType,
     protocol: String,
     conn: Option<LinkConnection>,
+    retries: HashMap<String, retry::Retry>,
     last_error: Option<String>,
     last_error_time: Option<Instant>,
 }
 
+impl Drop for LinkConnection {
+    fn drop(&mut self) {
+        self.metrics.alive.store(false, Ordering::Release);
+        self.task.abort();
+    }
+}
+
 impl LinkState {
+    fn new(link_type: LinkType, protocol: &str) -> Self {
+        Self {
+            link_type,
+            protocol: protocol.to_owned(),
+            conn: None,
+            retries: HashMap::new(),
+            last_error: None,
+            last_error_time: None,
+        }
+    }
+
+    fn record_error(&mut self, error: Option<String>) {
+        self.last_error = error;
+        self.last_error_time = Some(Instant::now());
+    }
+
     fn active_for(&self, key: &PublicKey) -> bool {
-        self.conn.as_ref().is_some_and(|conn| {
-            conn.info.remote_key == *key && conn.metrics.alive.load(Ordering::Relaxed)
-        })
+        self.conn
+            .as_ref()
+            .is_some_and(|conn| conn.info.remote_key == *key && conn.metrics.is_alive())
     }
 }
 
@@ -175,36 +198,18 @@ impl Links {
     /// For ephemeral or incoming links we drop the entire entry so it no longer
     /// appears in peer listings.
     pub fn cleanup_connection(&self, key: &PublicKey, peer_port: PeerPort, error: Option<String>) {
-        let mut links = self.links.write();
-        let mut to_remove = Vec::new();
-
-        for (uri, state) in links.iter_mut() {
-            let matches_peer = state
+        self.links.write().retain(|_, state| {
+            let matches = state
                 .conn
                 .as_ref()
-                .map(|conn| conn.info.remote_key == *key && conn.info.peer_port == peer_port)
-                .unwrap_or(false);
-
-            if !matches_peer {
-                continue;
+                .is_some_and(|c| c.info.remote_key == *key && c.info.peer_port == peer_port);
+            if !matches {
+                return true;
             }
-
-            if let Some(conn) = state.conn.take() {
-                conn.metrics.alive.store(false, Ordering::SeqCst);
-                conn.task.abort();
-            }
-
-            state.last_error = error.clone();
-            state.last_error_time = Some(Instant::now());
-
-            if matches!(state.link_type, LinkType::Ephemeral | LinkType::Incoming) {
-                to_remove.push(uri.clone());
-            }
-        }
-
-        for uri in to_remove {
-            links.remove(&uri);
-        }
+            state.conn.take();
+            state.record_error(error.clone());
+            state.link_type == LinkType::Persistent || !state.retries.is_empty()
+        });
     }
 
     /// Get our public key.
@@ -217,81 +222,17 @@ impl Links {
         *self.allowed_keys.write() = keys.into_iter().collect();
     }
 
-    /// Keep retrying a configured peer with exponential backoff, matching Go.
-    pub fn spawn_persistent_peer(self: &Arc<Self>, uri: String, sintf: String) {
-        let endpoint = match PeerUri::parse(uri.as_str()) {
-            Ok(endpoint) => endpoint,
-            Err(e) => {
-                warn!(uri = %endpoint_for_log(&uri), error = %e, "Invalid persistent peer URI");
-                return;
-            }
-        };
-        {
-            let mut map = self.links.write();
-            map.entry(uri.clone()).or_insert_with(|| LinkState {
-                link_type: LinkType::Persistent,
-                protocol: endpoint.url.scheme().to_owned(),
-                conn: None,
-                last_error: None,
-                last_error_time: None,
-            });
-        }
-        let links = Arc::clone(self);
-        tokio::spawn(async move {
-            let mut backoff = Duration::from_secs(2);
-            loop {
-                if !links.is_running() {
-                    break;
-                }
-                match links.dial(&endpoint, &sintf, LinkType::Persistent).await {
-                    Ok(key) => {
-                        backoff = Duration::from_secs(2);
-                        while links.is_running() && links.has_active_connection(&key) {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
-                        }
-                    }
-                    Err(LinkError::EmptyUri)
-                    | Err(LinkError::PriorityInvalid)
-                    | Err(LinkError::PasswordInvalid)
-                    | Err(LinkError::MaxBackoffInvalid)
-                    | Err(LinkError::PinnedKeyInvalid) => {
-                        warn!(uri = %endpoint_for_log(&uri), "Persistent peer URI rejected, not retrying");
-                        break;
-                    }
-                    Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("connection to self") {
-                            warn!(uri = %endpoint_for_log(&uri), "Persistent peer is this node, not retrying");
-                            break;
-                        }
-                        {
-                            let mut map = links.links.write();
-                            if let Some(state) = map.get_mut(&uri) {
-                                state.last_error = Some(msg.clone());
-                                state.last_error_time = Some(Instant::now());
-                            }
-                        }
-                        debug!(uri = %endpoint_for_log(&uri), error = %e, "Persistent peer connect failed");
-                        tokio::time::sleep(backoff).await;
-                        backoff = backoff.saturating_mul(2).min(endpoint.options.max_backoff);
-                    }
-                }
-            }
-        });
-    }
-
-    /// Disconnect from a peer by URI. Returns true if a connection was found and aborted.
+    /// Disconnect an active stream. A configured peer can reconnect.
     pub fn disconnect(&self, uri: &str) -> Result<bool, LinkError> {
         let mut links = self.links.write();
-        if let Some(state) = links.get_mut(uri) {
-            if let Some(conn) = state.conn.take() {
-                conn.metrics.alive.store(false, Ordering::SeqCst);
-                conn.task.abort();
-                return Ok(true);
-            }
+        let Some(state) = links.get_mut(uri) else {
+            return Ok(false);
+        };
+        let disconnected = state.conn.take().is_some();
+        if state.link_type != LinkType::Persistent && state.retries.is_empty() {
+            links.remove(uri);
         }
-
-        Ok(false)
+        Ok(disconnected)
     }
 }
 
@@ -303,6 +244,7 @@ fn unix_placeholder_addr() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream};
 
     #[tokio::test]

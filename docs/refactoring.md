@@ -97,7 +97,14 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
 - [x] Wait for both peer events before testing rates. Repeating the Linux
   baseline test reproduced 28 failures in a 160-run series. The revised
   test passed 100 consecutive attempts.
-- [ ] Bound persistent retry tasks to configured peers and verify removal.
+- [x] Measure RTT on the local stream before sending the router event.
+  Preserve the public key-only fallback for the manual update hook.
+  A failed keepalive now follows the same disconnect path as other writes.
+- [x] Tie retry tasks to the configured URI and source. Stop cancels open
+  streams and pending dials. Temporary disconnect still permits reconnects.
+  A successful admin removal cancels retries for the exact original URI.
+  Defer changing the existing error for a down peer or introducing distinct
+  removal by interface. Both change how callers identify a peer.
 - [ ] Isolate routing, discovery and TUN changes from daemon orchestration.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
 

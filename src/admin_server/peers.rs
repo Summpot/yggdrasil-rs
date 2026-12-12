@@ -59,8 +59,7 @@ fn remove(args: Option<Value>, ctx: &AdminContext) -> Reply {
         .links
         .as_ref()
         .ok_or("links manager not initialised")?
-        .disconnect(uri)
-        .map_err(|e| format!("failed to remove peer: {e}"))?;
+        .remove_peer(uri);
     if !removed {
         return Err("peer not found".into());
     }

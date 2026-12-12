@@ -88,7 +88,7 @@ impl LinkState {
             tx_bytes: metrics.tx.load(Ordering::Relaxed),
             rx_rate: metrics.rx_rate.load(Ordering::Relaxed),
             tx_rate: metrics.tx_rate.load(Ordering::Relaxed),
-            alive: metrics.alive.load(Ordering::Relaxed),
+            alive: metrics.is_alive(),
             rtt_us: metrics.rtt_us.load(Ordering::Relaxed),
         })
     }

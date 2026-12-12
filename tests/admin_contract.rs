@@ -162,3 +162,59 @@ async fn peers_require_the_existing_arguments_and_link_manager() {
         "links manager not initialised"
     );
 }
+
+#[tokio::test]
+async fn successful_remove_peer_retires_the_retry_task_too() {
+    use std::time::Duration;
+    use tokio::{net::TcpListener, time::timeout};
+    use yggdrasil_link::{Links, perform_handshake};
+
+    let (server, _) = new();
+    server.setup_handlers();
+    let (links, mut events) = Links::new(PrivateKey::generate());
+    let links = Arc::new(links);
+    links.start().await.unwrap();
+    server.set_links(Arc::clone(&links));
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("tcp://{}", tcp.local_addr().unwrap());
+    let args = Some(json!({"uri":uri}));
+    assert_eq!(
+        call(&server, "addPeer", args.clone()).await["status"],
+        "success"
+    );
+    let (mut remote, _) = timeout(Duration::from_secs(3), tcp.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // Until an active connection is present the existing command reports not found.
+    assert_eq!(
+        call(&server, "removePeer", args.clone()).await["error"],
+        "peer not found"
+    );
+    let key = PrivateKey::generate();
+    let _event = timeout(Duration::from_secs(5), async {
+        perform_handshake(&mut remote, &key, 0, &[]).await.unwrap();
+        events.recv().await.unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        call(&server, "removePeer", args.clone()).await["status"],
+        "success"
+    );
+    assert_eq!(
+        call(&server, "removePeer", args).await["error"],
+        "peer not found"
+    );
+    assert!(
+        timeout(Duration::from_millis(1500), tcp.accept())
+            .await
+            .is_err(),
+        "removed peer retried"
+    );
+    assert_eq!(
+        call(&server, "getPeers", None).await["response"]["peers"],
+        json!([])
+    );
+    links.stop();
+}

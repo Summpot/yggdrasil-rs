@@ -63,7 +63,10 @@ impl Links {
 
     /// Stop the links manager.
     pub fn stop(&self) {
-        self.server.write().take();
+        let mut server = self.server.write();
+        server.take();
+        self.links.write().clear();
+        drop(server);
         info!("Links manager stopped");
     }
 

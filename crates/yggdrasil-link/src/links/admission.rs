@@ -27,6 +27,7 @@ pub(super) struct Peer<'a> {
     pub priority: u8,
     pub password: &'a [u8],
     pub pins: &'a [PublicKey],
+    pub retry: Option<tokio::task::Id>,
 }
 
 pub(super) struct Pending<'a> {
@@ -84,6 +85,7 @@ impl Links {
                 password,
                 outbound,
                 pins: &pins,
+                retry: None,
             },
         )
         .await
@@ -153,6 +155,16 @@ impl Links {
         // The initial availability check only avoids needless work. The result
         // can change while authenticating, including on another transport.
         let mut links = self.links.write();
+        // Aborting a task is asynchronous. An old dial must not publish
+        // after a removal, even if the same URI has already been re-added.
+        if let Some(id) = peer.retry {
+            if !links
+                .get(peer.uri)
+                .is_some_and(|state| state.owns_retry(id))
+            {
+                return Err(LinkError::Closed);
+            }
+        }
         if links
             .get(peer.uri)
             .is_some_and(|state| state.conn.is_some())
@@ -199,20 +211,22 @@ impl Links {
             }
             status.alive.store(false, Ordering::SeqCst);
         });
-        links.insert(
-            peer.uri.to_owned(),
-            LinkState {
-                link_type: peer.link_type,
-                protocol: peer.protocol.to_owned(),
-                conn: Some(LinkConnection {
-                    info,
-                    metrics,
-                    task,
-                }),
-                last_error: None,
-                last_error_time: None,
-            },
-        );
+        let state = links
+            .entry(peer.uri.to_owned())
+            .or_insert_with(|| LinkState::new(peer.link_type, peer.protocol));
+        state.link_type = if state.retries.is_empty() {
+            peer.link_type
+        } else {
+            LinkType::Persistent
+        };
+        state.protocol.clone_from(&info.protocol);
+        state.conn = Some(LinkConnection {
+            info,
+            metrics,
+            task,
+        });
+        state.last_error = None;
+        state.last_error_time = None;
         let _ = self.event_tx.send(PeerConnectedEvent {
             public_key: key,
             ipv6_addr: ipv6_addr.clone(),

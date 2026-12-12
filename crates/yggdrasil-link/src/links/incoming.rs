@@ -246,6 +246,7 @@ impl Incoming {
             priority: self.priority,
             password: &self.password,
             pins: &self.pins,
+            retry: None,
             outbound: false,
         })?;
         let metadata = pending.authenticate(&mut stream).await?;
