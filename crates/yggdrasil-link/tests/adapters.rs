@@ -6,8 +6,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use yggdrasil_link::{
-    Link, LinkConfig, LinkError, TcpLink, TlsClientLink, TlsServerLink,
-    create_insecure_client_config, create_server_config,
+    Link, LinkConfig, LinkError, QuicLink, TcpLink, TlsClientLink, TlsServerLink,
+    create_client_endpoint, create_insecure_client_config, create_server_config,
+    create_server_endpoint,
 };
 use yggdrasil_types::PublicKey;
 
@@ -154,6 +155,76 @@ async fn tls_adapters_exchange_in_both_directions() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (client, server) = tokio::join!(client, server);
         exchange(&client.unwrap(), &server).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn quic_pair() -> (
+    quinn::Endpoint,
+    quinn::Endpoint,
+    quinn::Connection,
+    quinn::Connection,
+) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let server = create_server_endpoint(bind, cert.cert.der().clone(), key.into()).unwrap();
+    let client = create_client_endpoint(bind).unwrap();
+    let dial = client
+        .connect(server.local_addr().unwrap(), "localhost")
+        .unwrap();
+    let (outbound, inbound) = tokio::join!(dial, async { server.accept().await.unwrap().await });
+    (client, server, outbound.unwrap(), inbound.unwrap())
+}
+
+#[tokio::test]
+async fn quic_adapter_resumes_an_interrupted_frame_and_recognizes_stream_end() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let bytes = b"\0\x03abc\0\0\0\x01d";
+        for cut in 1..5 {
+            let (_client, _server, outbound, inbound) = quic_pair().await;
+            let (mut sender, _reply) = outbound.open_bi().await.unwrap();
+            // QUIC only exposes the stream once data arrives.
+            sender.write_all(&bytes[..cut]).await.unwrap();
+            let receiver = QuicLink::accept(inbound, PublicKey::default(), config())
+                .await
+                .unwrap();
+            {
+                let mut read = receiver.recv();
+                assert!(futures::poll!(&mut read).is_pending());
+            }
+            sender.write_all(&bytes[cut..]).await.unwrap();
+            sender.finish().unwrap();
+            assert_eq!(receiver.recv().await.unwrap(), b"abc", "cut {cut}");
+            assert!(receiver.recv().await.unwrap().is_empty());
+            assert_eq!(receiver.recv().await.unwrap(), b"d");
+            assert!(matches!(receiver.recv().await, Err(LinkError::Closed)));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn quic_stream_reset_preserves_the_transport_error() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (_client, _server, outbound, inbound) = quic_pair().await;
+        let (mut sender, _reply) = outbound.open_bi().await.unwrap();
+        sender.write_all(b"\0\x01a").await.unwrap();
+        let link = QuicLink::accept(inbound, PublicKey::default(), config())
+            .await
+            .unwrap();
+        assert_eq!(link.recv().await.unwrap(), b"a");
+        sender.reset(19u32.into()).unwrap();
+        let Err(LinkError::Io(error)) = link.recv().await else {
+            panic!("expected a QUIC stream reset");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(
+            matches!(error.get_ref().unwrap().downcast_ref::<quinn::ReadError>(),
+            Some(quinn::ReadError::Reset(code)) if *code == 19u32.into())
+        );
     })
     .await
     .unwrap();

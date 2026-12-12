@@ -1,5 +1,6 @@
 //! QUIC link implementation using quinn.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::sync::Mutex;
 use yggdrasil_types::PublicKey;
 
-use crate::framed::frame_len;
+use crate::framed::{FrameReader, frame_len};
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
 /// Bound the time to open a stream on both the adapter and manager paths.
@@ -28,7 +29,7 @@ pub struct QuicLink {
     info: LinkInfo,
     connection: Connection,
     send_stream: Mutex<SendStream>,
-    recv_stream: Mutex<RecvStream>,
+    recv_stream: Mutex<FrameReader<RecvStream>>,
     connected: AtomicBool,
     config: LinkConfig,
 }
@@ -64,7 +65,7 @@ impl QuicLink {
             },
             connection,
             send_stream: Mutex::new(send_stream),
-            recv_stream: Mutex::new(recv_stream),
+            recv_stream: Mutex::new(FrameReader::new(recv_stream)),
             connected: AtomicBool::new(true),
             config,
         })
@@ -95,7 +96,7 @@ impl QuicLink {
             },
             connection,
             send_stream: Mutex::new(send_stream),
-            recv_stream: Mutex::new(recv_stream),
+            recv_stream: Mutex::new(FrameReader::new(recv_stream)),
             connected: AtomicBool::new(true),
             config,
         })
@@ -139,26 +140,24 @@ impl Link for QuicLink {
             return Err(LinkError::Closed);
         }
 
-        let mut stream = self.recv_stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await.map_err(|e| match e {
-            quinn::ReadExactError::FinishedEarly(_) => LinkError::Closed,
-            quinn::ReadExactError::ReadError(e) => LinkError::Io(std::io::Error::other(e)),
-        })?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        frame_len(len, self.config.max_message_size)?;
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await.map_err(|e| match e {
-            quinn::ReadExactError::FinishedEarly(_) => LinkError::Closed,
-            quinn::ReadExactError::ReadError(e) => LinkError::Io(std::io::Error::other(e)),
-        })?;
-
-        Ok(buf)
+        self.recv_stream
+            .lock()
+            .await
+            .recv(self.config.max_message_size)
+            .await
+            .map_err(|error| {
+                // Preserve the standalone QUIC adapter's original error contract.
+                match error {
+                    LinkError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                        LinkError::Closed
+                    }
+                    LinkError::Io(e) => LinkError::Io(match e.downcast::<quinn::ReadError>() {
+                        Ok(e) => io::Error::other(e),
+                        Err(e) => e,
+                    }),
+                    other => other,
+                }
+            })
     }
 
     async fn close(&self) -> Result<(), LinkError> {
