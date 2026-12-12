@@ -1,0 +1,90 @@
+name: Publish a native Linux image
+description: Package one musl artifact using the debug or release tag policy.
+
+inputs:
+  arch:
+    description: Docker architecture
+    required: true
+  artifact:
+    description: Artifact name from the Rust build matrix
+    required: true
+  registry:
+    description: Target registry
+    required: true
+  version:
+    description: Release tag, empty for debug builds
+    default: ''
+    required: false
+
+outputs:
+  digest:
+    description: Immutable reference for the multi-architecture manifest
+    value: ${{ steps.publish.outputs.digest }}
+  release-tag:
+    description: Architecture-specific tag produced by the metadata action
+    value: ${{ steps.release.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Download this run's binary
+      if: inputs.version == ''
+      uses: actions/download-artifact@v4
+      with:
+        name: ${{ inputs.artifact }}
+        path: binaries
+
+    - name: Download the published release archive
+      if: inputs.version != ''
+      uses: robinraju/release-downloader@v1
+      with:
+        tag: ${{ inputs.version }}
+        fileName: ${{ inputs.artifact }}-${{ inputs.version }}.tar.gz
+
+    - name: Extract the release binary
+      if: inputs.version != ''
+      shell: bash
+      env:
+        ASSET: ${{ inputs.artifact }}-${{ inputs.version }}.tar.gz
+      run: |
+        mkdir -p binaries
+        tar -xzf "$ASSET" -C binaries yggdrasil
+        test -x binaries/yggdrasil
+
+    - uses: docker/setup-buildx-action@v3
+    - uses: docker/login-action@v3
+      with:
+        registry: ${{ inputs.registry }}
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    - id: debug
+      if: inputs.version == ''
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ inputs.registry }}/${{ github.repository }}
+        tags: |
+          type=ref,event=branch,suffix=-debug-${{ inputs.arch }}
+          type=ref,event=pr,suffix=-debug-${{ inputs.arch }}
+          type=sha,prefix={{branch}}-,suffix=-debug-${{ inputs.arch }}
+          type=raw,value=latest-debug-${{ inputs.arch }},enable={{is_default_branch}}
+
+    - id: release
+      if: inputs.version != ''
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ inputs.registry }}/${{ github.repository }}
+        # Only the combined manifest owns the unqualified latest tag.
+        flavor: latest=false
+        tags: |
+          type=semver,pattern={{version}}-${{ inputs.arch }},value=${{ inputs.version }}
+          type=raw,value=latest-${{ inputs.arch }}
+
+    - id: publish
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.release.outputs.tags || steps.debug.outputs.tags }}
+        labels: ${{ steps.release.outputs.labels || steps.debug.outputs.labels }}
+        platforms: linux/${{ inputs.arch }}

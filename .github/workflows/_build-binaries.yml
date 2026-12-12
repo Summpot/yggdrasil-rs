@@ -15,6 +15,9 @@ on:
       artifact-names:
         description: 'JSON array of artifact names'
         value: ${{ jobs.targets.outputs.artifact-names }}
+      images:
+        description: "Musl artifact and native runner by Docker architecture"
+        value: ${{ jobs.targets.outputs.images }}
       archives:
         description: "Release asset names and archive formats"
         value: ${{ jobs.targets.outputs.archives }}

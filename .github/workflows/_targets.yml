@@ -7,6 +7,8 @@ on:
         value: ${{ jobs.plan.outputs.builds }}
       tests:
         value: ${{ jobs.plan.outputs.tests }}
+      images:
+        value: ${{ jobs.plan.outputs.images }}
       archives:
         value: ${{ jobs.plan.outputs.archives }}
       artifact-names:
@@ -19,6 +21,7 @@ jobs:
     outputs:
       builds: ${{ steps.matrix.outputs.builds }}
       tests: ${{ steps.matrix.outputs.tests }}
+      images: ${{ steps.matrix.outputs.images }}
       archives: ${{ steps.matrix.outputs.archives }}
       artifact-names: ${{ steps.matrix.outputs.artifact-names }}
     steps:
@@ -40,14 +43,19 @@ jobs:
               ("macos-15-intel", "x86_64-apple-darwin", "macos-amd64", ""),
               ("macos-latest", "aarch64-apple-darwin", "macos-arm64", ""),
           ]
-          builds, tests, archives = [], [], []
+          builds, tests, archives, images = [], [], [], {}
           for runner, target, suffix, container in platforms:
               name = f"yggdrasil-{suffix}"
               ext = "zip" if "windows" in target else "tar.gz"
               native = dict(os=runner, target=target)
               builds.append(dict(**native, artifact_name=name, container=container))
               archives.append(dict(name=name, ext=ext))
-              if not container:
+              if container:
+                  _, arch, _ = suffix.split("-")
+                  if arch in images:
+                      raise ValueError(f"Duplicate Linux image for {arch}")
+                  images[arch] = dict(name=name, os=runner)
+              else:
                   tests.append(native)
 
           names = [a["name"] for a in archives]
@@ -56,5 +64,5 @@ jobs:
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               for key, rows in [("builds", builds), ("tests", tests),
-                                ("archives", archives), ("artifact-names", names)]:
+                                ("images", images), ("archives", archives), ("artifact-names", names)]:
                   print(f"{key}=" + json.dumps(rows, separators=(",", ":")), file=out)

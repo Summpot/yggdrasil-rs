@@ -103,115 +103,47 @@ jobs:
 
   release-docker-amd64:
     name: Release Docker Image (linux/amd64)
-    env:
-      ASSET: yggdrasil-linux-amd64-musl-${{ needs.create-release.outputs.version }}.tar.gz
-    needs: [create-release, upload-release-assets]
-    runs-on: ubuntu-latest
+    needs: [create-release, build-binaries, upload-release-assets]
+    runs-on: ${{ fromJSON(needs.build-binaries.outputs.images).amd64.os }}
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      tag: ${{ steps.image.outputs.release-tag }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download release asset
-        uses: robinraju/release-downloader@v1
+      - uses: actions/checkout@v4
         with:
-          tag: ${{ needs.create-release.outputs.version }}
-          fileName: ${{ env.ASSET }}
-
-      - name: Extract binaries
-        run: |
-          mkdir -p binaries
-          tar -xzf "$ASSET" -C binaries
-          ls -la binaries
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+          persist-credentials: false
+      - id: image
+        uses: ./.github/actions/publish-image
         with:
+          arch: amd64
+          artifact: ${{ fromJSON(needs.build-binaries.outputs.images).amd64.name }}
           registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}-amd64,value=${{ needs.create-release.outputs.version }}
-            type=raw,value=latest-amd64
-
-      - name: Build and push Docker image (linux/amd64)
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64
-          build-args: |
-            TARGETARCH=amd64
+          version: ${{ needs.create-release.outputs.version }}
 
   release-docker-arm64:
     name: Release Docker Image (linux/arm64)
-    env:
-      ASSET: yggdrasil-linux-arm64-musl-${{ needs.create-release.outputs.version }}.tar.gz
-    needs: [create-release, upload-release-assets]
-    runs-on: ubuntu-latest
+    needs: [create-release, build-binaries, upload-release-assets]
+    runs-on: ${{ fromJSON(needs.build-binaries.outputs.images).arm64.os }}
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      tag: ${{ steps.image.outputs.release-tag }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Download release asset
-        uses: robinraju/release-downloader@v1
+      - uses: actions/checkout@v4
         with:
-          tag: ${{ needs.create-release.outputs.version }}
-          fileName: ${{ env.ASSET }}
-
-      - name: Extract binaries
-        run: |
-          mkdir -p binaries
-          tar -xzf "$ASSET" -C binaries
-          ls -la binaries
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+          persist-credentials: false
+      - id: image
+        uses: ./.github/actions/publish-image
         with:
+          arch: arm64
+          artifact: ${{ fromJSON(needs.build-binaries.outputs.images).arm64.name }}
           registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}-arm64,value=${{ needs.create-release.outputs.version }}
-            type=raw,value=latest-arm64
-
-      - name: Build and push Docker image (linux/arm64)
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/arm64
-          build-args: |
-            TARGETARCH=arm64
+          version: ${{ needs.create-release.outputs.version }}
 
   release-docker-manifest:
     name: Create Docker Multi-arch Manifest
@@ -232,6 +164,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create and push multi-arch manifest
+        env:
+          AMD64_DIGEST: ${{ needs.release-docker-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.release-docker-arm64.outputs.digest }}
         run: |
           image="$REGISTRY/${IMAGE_NAME,,}"
           release=${VERSION#v}
@@ -241,7 +176,7 @@ jobs:
           docker buildx imagetools create \
             -t "$image:$VERSION" -t "$image:latest" \
             -t "$image:$minor" -t "$image:$major" \
-            "$image:$release-amd64" "$image:$release-arm64"
+            "$image@$AMD64_DIGEST" "$image@$ARM64_DIGEST"
 
       - name: Generate image digest
         id: digest
@@ -254,13 +189,14 @@ jobs:
         shell: python
         env:
           DIGEST: ${{ steps.digest.outputs.digest }}
+          AMD64_TAG: ${{ needs.release-docker-amd64.outputs.tag }}
+          ARM64_TAG: ${{ needs.release-docker-arm64.outputs.tag }}
         run: |
           import os
           from pathlib import Path
 
           repo = os.environ["REGISTRY"] + "/" + os.environ["IMAGE_NAME"].lower()
           image = repo + ":" + os.environ["VERSION"]
-          arch_image = repo + ":" + os.environ["VERSION"].removeprefix("v")
           notes = f"""## Docker images
 
           Pull the tagged release or the latest image from GitHub Container Registry.
@@ -274,8 +210,8 @@ jobs:
 
           | Platform | Image |
           | --- | --- |
-          | linux/amd64 | `{arch_image}-amd64` |
-          | linux/arm64 | `{arch_image}-arm64` |
+          | linux/amd64 | `{repo}:{os.environ["AMD64_TAG"]}` |
+          | linux/arm64 | `{repo}:{os.environ["ARM64_TAG"]}` |
 
           ### Run on Linux
 
