@@ -1,0 +1,60 @@
+name: Rust targets
+
+on:
+  workflow_call:
+    outputs:
+      builds:
+        value: ${{ jobs.plan.outputs.builds }}
+      tests:
+        value: ${{ jobs.plan.outputs.tests }}
+      archives:
+        value: ${{ jobs.plan.outputs.archives }}
+      artifact-names:
+        value: ${{ jobs.plan.outputs.artifact-names }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      builds: ${{ steps.matrix.outputs.builds }}
+      tests: ${{ steps.matrix.outputs.tests }}
+      archives: ${{ steps.matrix.outputs.archives }}
+      artifact-names: ${{ steps.matrix.outputs.artifact-names }}
+    steps:
+      - id: matrix
+        shell: python
+        run: |
+          import json
+          import os
+
+          # Native runners also run the workspace tests. The two musl
+          # builds supply the static binaries used by the Docker images.
+          platforms = [
+              ("ubuntu-latest", "x86_64-unknown-linux-gnu", "linux-amd64", ""),
+              ("ubuntu-24.04-arm", "aarch64-unknown-linux-gnu", "linux-arm64", ""),
+              ("ubuntu-latest", "x86_64-unknown-linux-musl", "linux-amd64-musl", "ghcr.io/blackdex/rust-musl:x86_64-musl-stable"),
+              ("ubuntu-24.04-arm", "aarch64-unknown-linux-musl", "linux-arm64-musl", "ghcr.io/blackdex/rust-musl:aarch64-musl-stable"),
+              ("windows-latest", "x86_64-pc-windows-msvc", "windows-amd64", ""),
+              ("windows-11-arm", "aarch64-pc-windows-msvc", "windows-arm64", ""),
+              ("macos-15-intel", "x86_64-apple-darwin", "macos-amd64", ""),
+              ("macos-latest", "aarch64-apple-darwin", "macos-arm64", ""),
+          ]
+          builds, tests, archives = [], [], []
+          for runner, target, suffix, container in platforms:
+              name = f"yggdrasil-{suffix}"
+              ext = "zip" if "windows" in target else "tar.gz"
+              native = dict(os=runner, target=target)
+              builds.append(dict(**native, artifact_name=name, container=container))
+              archives.append(dict(name=name, ext=ext))
+              if not container:
+                  tests.append(native)
+
+          names = [a["name"] for a in archives]
+          if len(set(names)) != len(names) or len({b["target"] for b in builds}) != len(builds):
+              raise ValueError("Duplicate target or artifact name")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              for key, rows in [("builds", builds), ("tests", tests),
+                                ("archives", archives), ("artifact-names", names)]:
+                  print(f"{key}=" + json.dumps(rows, separators=(",", ":")), file=out)

@@ -61,23 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        artifact:
-          - name: yggdrasil-linux-amd64
-            ext: tar.gz
-          - name: yggdrasil-linux-arm64
-            ext: tar.gz
-          - name: yggdrasil-linux-amd64-musl
-            ext: tar.gz
-          - name: yggdrasil-linux-arm64-musl
-            ext: tar.gz
-          - name: yggdrasil-windows-amd64
-            ext: zip
-          - name: yggdrasil-windows-arm64
-            ext: zip
-          - name: yggdrasil-macos-amd64
-            ext: tar.gz
-          - name: yggdrasil-macos-arm64
-            ext: tar.gz
+        artifact: ${{ fromJSON(needs.build-binaries.outputs.archives) }}
 
     steps:
       - name: Download artifact

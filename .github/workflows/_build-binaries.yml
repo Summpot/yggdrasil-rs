@@ -14,78 +14,27 @@ on:
     outputs:
       artifact-names:
         description: 'JSON array of artifact names'
-        value: ${{ jobs.build-binaries.outputs.artifact-names }}
+        value: ${{ jobs.targets.outputs.artifact-names }}
+      archives:
+        description: "Release asset names and archive formats"
+        value: ${{ jobs.targets.outputs.archives }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  targets:
+    uses: ./.github/workflows/_targets.yml
+
   build-binaries:
+    needs: targets
     name: Build on ${{ matrix.os }} (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     container: ${{ matrix.container }}
-    outputs:
-      artifact-names: ${{ steps.set-outputs.outputs.artifact-names }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Linux amd64 (native)
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact_name: yggdrasil-linux-amd64
-            artifact_ext: tar.gz
-            arch: amd64
-            container: ''
-          # Linux arm64 (native on arm runner)
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            artifact_name: yggdrasil-linux-arm64
-            artifact_ext: tar.gz
-            arch: arm64
-            container: ''
-          # Linux amd64 musl (container)
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-musl
-            artifact_name: yggdrasil-linux-amd64-musl
-            artifact_ext: tar.gz
-            arch: amd64
-            container: ghcr.io/blackdex/rust-musl:x86_64-musl-stable
-          # Linux arm64 musl (container on arm runner)
-          - os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            artifact_name: yggdrasil-linux-arm64-musl
-            artifact_ext: tar.gz
-            arch: arm64
-            container: ghcr.io/blackdex/rust-musl:aarch64-musl-stable
-          # Windows amd64 (native)
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact_name: yggdrasil-windows-amd64
-            artifact_ext: zip
-            arch: amd64
-            container: ''
-          # Windows arm64 (native on arm runner)
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            artifact_name: yggdrasil-windows-arm64
-            artifact_ext: zip
-            arch: arm64
-            container: ''
-          # macOS amd64 (native on intel runner)
-          - os: macos-15-intel
-            target: x86_64-apple-darwin
-            artifact_name: yggdrasil-macos-amd64
-            artifact_ext: tar.gz
-            arch: amd64
-            container: ''
-          # macOS arm64 (native)
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: yggdrasil-macos-arm64
-            artifact_ext: tar.gz
-            arch: arm64
-            container: ''
+        include: ${{ fromJSON(needs.targets.outputs.builds) }}
 
     steps:
       - name: Checkout code
@@ -166,9 +115,3 @@ jobs:
           path: artifacts/
           if-no-files-found: error
           retention-days: 30
-
-      - name: Set outputs
-        id: set-outputs
-        if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: |
-          echo 'artifact-names=["yggdrasil-linux-amd64","yggdrasil-linux-arm64","yggdrasil-linux-amd64-musl","yggdrasil-linux-arm64-musl","yggdrasil-windows-amd64","yggdrasil-windows-arm64","yggdrasil-macos-amd64","yggdrasil-macos-arm64"]' >> $GITHUB_OUTPUT
