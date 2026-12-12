@@ -1,7 +1,7 @@
 //! Pathfinder for discovering routes to destinations.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 use yggdrasil_wire::{PathNotify, PathNotifyInfo, Traffic};
@@ -43,12 +43,22 @@ impl Pathfinder {
 
     /// Update our path info.
     pub fn update_info(&mut self, path: Vec<PeerPort>, key: &PrivateKey) {
-        self.info.seq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        self.info.path = path;
-        self.info.sign(key);
+        self.info = Self::signed_info(path, key);
+    }
+
+    /// Sign a local snapshot for a path response. The sequence on the wire
+    /// uses Unix seconds, independent of the monotonic cache timers.
+    pub fn signed_info(path: Vec<PeerPort>, key: &PrivateKey) -> PathNotifyInfo {
+        let mut info = PathNotifyInfo {
+            seq: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            path,
+            sig: Default::default(),
+        };
+        info.sign(key);
+        info
     }
 
     /// The plain lookup API only consults known paths.

@@ -111,3 +111,56 @@ fn valid_unsolicited_paths_are_still_accepted() {
     assert!(f.get_path(&key.public_key()).unwrap().is_empty());
     assert!(f.take_cached_traffic(&key.public_key()).is_none());
 }
+
+#[test]
+fn begin_lookup_throttles_the_transformed_key_without_overwriting_the_first_packet() {
+    use std::sync::Arc;
+    use yggdrasil_routing::{Router, RouterCallbacks};
+    struct SharedPrefix;
+    impl RouterCallbacks for SharedPrefix {
+        fn bloom_transform(&self, _: &PublicKey) -> PublicKey {
+            PublicKey::from([9; 32])
+        }
+        fn path_notify(&self, _: &PublicKey) {}
+    }
+    let key = PrivateKey::generate();
+    let dest = key.public_key();
+    let mut r = Router::new(
+        PrivateKey::generate(),
+        RouterConfig {
+            path_throttle: Duration::from_secs(60),
+            ..Default::default()
+        },
+        Arc::new(SharedPrefix),
+    );
+    let me = *r.public_key();
+    let partial = PublicKey::from([8; 32]);
+    let first = Traffic::new(me, partial, vec![1]);
+    let second = Traffic::new(me, dest, vec![2]);
+    let lookup = r.begin_path_lookup(partial, Some(first)).unwrap();
+    assert_eq!(lookup.source, me);
+    assert_eq!(lookup.dest, partial);
+    assert!(lookup.from.is_empty());
+    assert!(r.begin_path_lookup(dest, Some(second)).is_none());
+    let cached = r
+        .handle_path_notify(&notify(&key, me, 42, vec![3]))
+        .unwrap();
+    assert_eq!(cached.dest, dest);
+    assert_eq!(cached.payload, [1]);
+    assert!(r.begin_path_lookup(dest, None).is_none());
+    r.mark_path_broken(&dest);
+    assert!(r.begin_path_lookup(dest, None).is_some());
+}
+
+#[test]
+fn cached_and_live_announcements_sign_the_supplied_coordinates() {
+    let key = PrivateKey::generate();
+    let mut f = finder();
+    f.update_info(vec![7, 8], &key);
+    let live = Pathfinder::signed_info(vec![7, 8], &key);
+    for info in [f.info, live] {
+        assert!(info.seq > 0);
+        assert_eq!(info.path, [7, 8]);
+        assert!(info.verify(&key.public_key()));
+    }
+}

@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use yggdrasil_address::{self, Address};
-use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, WireError};
-use yggdrasil_wire::{PathNotify, Traffic, WireDecode, WireEncode};
+use yggdrasil_types::{PrivateKey, PublicKey, WireError};
+use yggdrasil_wire::{WireDecode, WireEncode};
 
 use crate::bloom::{BloomManager, RoutingBloom, WireBloom};
 use crate::config::{RouterCallbacks, RouterConfig};
@@ -15,6 +15,7 @@ use crate::types::RouterInfo;
 
 mod announcements;
 mod control;
+mod discovery;
 #[cfg(test)]
 mod lookup_tests;
 mod parent;
@@ -84,64 +85,6 @@ impl Router {
         self.blooms.transform_key(key)
     }
 
-    /// Determine whether we should send a lookup for the given destination
-    /// using the configured transform.
-    pub fn should_send_lookup(&self, dest: &PublicKey) -> bool {
-        let xform = self.transform_key(dest);
-        self.pathfinder.should_send_lookup_for(dest, &xform)
-    }
-
-    /// Determine whether we should send a lookup for a pre-transformed key.
-    pub fn should_send_lookup_for(&self, dest: &PublicKey, xform: &PublicKey) -> bool {
-        self.pathfinder.should_send_lookup_for(dest, xform)
-    }
-
-    /// Record that we sent a lookup (throttling) for the given destination.
-    pub fn mark_lookup_sent(&mut self, dest: PublicKey) {
-        let xform = self.transform_key(&dest);
-        self.pathfinder.mark_lookup_sent_for(dest, xform);
-    }
-
-    /// Record that we sent a lookup using a precomputed transform.
-    pub fn mark_lookup_sent_for(&mut self, dest: PublicKey, xform: PublicKey) {
-        self.pathfinder.mark_lookup_sent_for(dest, xform);
-    }
-
-    /// Cache traffic while waiting for a path lookup response.
-    pub fn cache_rumor_traffic(&mut self, xform: PublicKey, traffic: Traffic) {
-        self.pathfinder
-            .cache_rumor_traffic(xform, Box::new(traffic));
-    }
-
-    /// Take cached traffic for a destination (if any).
-    pub fn take_cached_traffic(&mut self, dest: &PublicKey) -> Option<Box<Traffic>> {
-        self.pathfinder.take_cached_traffic(dest)
-    }
-
-    /// Handle a PathNotify destined for us, returning any buffered traffic
-    /// that should now be forwarded.
-    pub fn handle_path_notify(&mut self, notify: &PathNotify) -> Option<Box<Traffic>> {
-        let transform = {
-            let blooms = &self.blooms;
-            move |k: &PublicKey| blooms.transform_key(k)
-        };
-
-        if self
-            .pathfinder
-            .handle_notify(notify, &self.public_key, transform)
-        {
-            self.callbacks.path_notify(&notify.source);
-            return self.pathfinder.take_cached_traffic(&notify.source);
-        }
-
-        None
-    }
-
-    /// Mark a path as broken in the pathfinder state.
-    pub fn mark_path_broken(&mut self, dest: &PublicKey) {
-        self.pathfinder.mark_broken(dest);
-    }
-
     /// Find a known public key that corresponds to the given Yggdrasil IPv6 address.
     ///
     /// This checks all known router infos and currently connected peers, returning
@@ -171,16 +114,6 @@ impl Router {
         }
 
         None
-    }
-
-    /// Retrieve a cached path discovered via the pathfinder (if any).
-    pub fn get_pathfinder_path(&self, dest: &PublicKey) -> Option<Vec<PeerPort>> {
-        self.pathfinder.get_path(dest).cloned()
-    }
-
-    /// Reset the path timeout for a destination when we see traffic from it.
-    pub fn reset_path_timeout(&mut self, key: &PublicKey) {
-        self.pathfinder.reset_timeout(key);
     }
 
     /// Perform maintenance tasks.
@@ -272,19 +205,9 @@ impl Router {
             .collect()
     }
 
-    /// Known pathfinder paths: `(key, path, sequence)`.
-    pub fn path_entries(&self) -> Vec<(PublicKey, Vec<PeerPort>, u64)> {
-        self.pathfinder.list_paths()
-    }
-
     /// Number of routing-table (tree info) entries.
     pub fn routing_entry_count(&self) -> u64 {
         self.infos.len() as u64
-    }
-
-    /// Install a pathfinder path (admin/tests).
-    pub fn install_path(&mut self, dest: PublicKey, path: Vec<PeerPort>, seq: u64) {
-        self.pathfinder.install_path(dest, path, seq);
     }
 }
 

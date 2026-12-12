@@ -1,11 +1,11 @@
 //! Forwarding, path discovery and replay of one buffered packet.
 use super::{RoutingRuntime, delivery};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tracing::{debug, trace};
 use yggdrasil_link::OutgoingPacket;
+use yggdrasil_routing::Pathfinder;
 use yggdrasil_types::{PeerPort, PublicKey};
-use yggdrasil_wire::{PathBroken, PathLookup, PathNotify, PathNotifyInfo, Traffic};
+use yggdrasil_wire::{PathBroken, PathLookup, PathNotify, Traffic};
 
 impl RoutingRuntime {
     /// Handle a PathLookup packet.
@@ -32,12 +32,7 @@ impl RoutingRuntime {
         self.broadcast_lookup(&lookup, from);
 
         if let Some(path) = self_path.filter(|_| dest_xform == self_xform) {
-            let mut info = PathNotifyInfo {
-                seq: current_epoch_seconds(),
-                path,
-                sig: Default::default(),
-            };
-            info.sign(self.core.private_key());
+            let info = Pathfinder::signed_info(path, self.core.private_key());
             self.forward_path_notify(PathNotify {
                 path: lookup.from,
                 watermark: u64::MAX,
@@ -180,38 +175,11 @@ impl RoutingRuntime {
 
     /// Initiate a lookup for the given destination key (which may be partial/transformed).
     pub(super) fn initiate_path_lookup(&self, dest: PublicKey, maybe_traffic: Option<Traffic>) {
-        let lookup = {
-            let mut router = self.router.write();
-            let xform = router.transform_key(&dest);
-
-            if !router.should_send_lookup_for(&dest, &xform) {
-                return;
-            }
-
-            let from_path = router.get_path(self.core.public_key()).unwrap_or_default();
-
-            router.mark_lookup_sent_for(dest, xform);
-
-            if let Some(tr) = maybe_traffic {
-                router.cache_rumor_traffic(xform, tr);
-            }
-
-            PathLookup {
-                source: *self.core.public_key(),
-                dest,
-                from: from_path,
-            }
-        };
-
-        self.broadcast_lookup(&lookup, *self.core.public_key());
+        let lookup = self.router.write().begin_path_lookup(dest, maybe_traffic);
+        if let Some(lookup) = lookup {
+            self.broadcast_lookup(&lookup, *self.core.public_key());
+        }
     }
-}
-
-fn current_epoch_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 #[cfg(test)]
