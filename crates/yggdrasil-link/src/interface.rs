@@ -44,6 +44,16 @@ pub fn apply_source_interface(socket: &socket2::Socket, iface: &str) -> Result<(
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
+        // Linux copies at most IFNAMSIZ - 1 bytes. An embedded NUL
+        // shortens the name or, at offset zero, clears the binding.
+        const IFNAMSIZ: usize = 16;
+        if iface.len() >= IFNAMSIZ || iface.as_bytes().contains(&0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid source interface name",
+            )
+            .into());
+        }
         socket
             .bind_device(Some(iface.as_bytes()))
             .map_err(LinkError::Io)?;
@@ -97,6 +107,28 @@ pub fn source_interface_bind_needed(iface: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn interface_names_must_reach_the_kernel_intact() {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        for iface in [
+            "\0unused",
+            "lo\0unused",
+            "abcdefghijklmnop",
+            "1234567890123\u{7f51}",
+        ] {
+            assert!(matches!(
+                apply_source_interface(&socket, iface),
+                Err(LinkError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+    }
+
     #[test]
     fn source_interface_bind_hook_covers_unix_and_empty() {
         assert!(source_interface_bind_needed("eth0"));
