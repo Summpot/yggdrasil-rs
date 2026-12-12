@@ -33,7 +33,12 @@ pub(super) fn register(server: &AdminServer) {
                 build_version: VERSION.into(),
                 public_key: hex::encode(core.public_key().as_bytes()),
                 ip_address: core.address().to_string(),
-                subnet: format!("{}/64", core.subnet()),
+                // Preserve the getSelf response's historical extra suffix.
+                subnet: format!(
+                    "{}/{}",
+                    core.subnet(),
+                    yggdrasil_address::Subnet::PREFIX_LEN
+                ),
                 routing_entries,
             })
         },

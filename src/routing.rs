@@ -87,13 +87,12 @@ impl RoutingRuntime {
             .expect("IPv6 destination address slice is exactly 16 bytes");
         let dest_addr: std::net::Ipv6Addr = dst_bytes.into();
 
-        // Only handle Yggdrasil range
-        if dst_bytes[0] != 0x02 && dst_bytes[0] != 0x03 {
+        let dest_ygg_addr = yggdrasil_address::Address::from_bytes(dst_bytes);
+        if !dest_ygg_addr.is_in_network() {
             trace!(dst = %dest_addr, "Destination not in Yggdrasil range, ignoring");
             return None;
         }
 
-        let dest_ygg_addr = yggdrasil_address::Address::from_bytes(dst_bytes);
         let dest_key = {
             let router = self.router.read();
             router.key_for_address(&dest_ygg_addr)

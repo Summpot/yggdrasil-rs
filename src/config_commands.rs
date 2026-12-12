@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 use std::path::PathBuf;
 use yggdrasil::NodeConfig;
+use yggdrasil_address::Subnet;
 
 pub(crate) mod input;
 
@@ -104,18 +105,21 @@ pub(crate) fn export_key(config: &NodeConfig) -> Result<()> {
     Ok(())
 }
 
+// Both CLI modes historically append a second prefix length to the CIDR.
+pub(crate) fn subnet_output(subnet: Subnet) -> String {
+    format!("{subnet}/{}", Subnet::PREFIX_LEN)
+}
+
 fn generate_keys() -> Result<()> {
     let private_key = yggdrasil_types::PrivateKey::generate();
     let public_key = private_key.public_key();
     let address =
         yggdrasil_address::addr_for_key(&public_key).context("Failed to derive address")?;
-    let subnet =
-        yggdrasil_address::subnet_for_key(&public_key).context("Failed to derive subnet")?;
 
     println!("Private key: {}", hex::encode(private_key.as_bytes()));
     println!("Public key:  {}", hex::encode(public_key.as_bytes()));
     println!("Address:     {}", address);
-    println!("Subnet:      {}/64", subnet);
+    println!("Subnet:      {}", subnet_output(address.subnet()));
     Ok(())
 }
 
@@ -126,21 +130,15 @@ fn info(config_path: Option<PathBuf>, address: bool, subnet: bool, public_key: b
 
     let show_all = !address && !subnet && !public_key;
 
-    if address || show_all {
+    if address || subnet || show_all {
         let addr = yggdrasil_address::addr_for_key(&pub_key).context("Failed to derive address")?;
-        if show_all {
-            println!("Address: {}", addr);
-        } else {
-            println!("{}", addr);
+        if address || show_all {
+            let label = if show_all { "Address: " } else { "" };
+            println!("{label}{addr}");
         }
-    }
-
-    if subnet || show_all {
-        let sub = yggdrasil_address::subnet_for_key(&pub_key).context("Failed to derive subnet")?;
-        if show_all {
-            println!("Subnet:  {}/64", sub);
-        } else {
-            println!("{}/64", sub);
+        if subnet || show_all {
+            let label = if show_all { "Subnet:  " } else { "" };
+            println!("{label}{}", subnet_output(addr.subnet()));
         }
     }
 

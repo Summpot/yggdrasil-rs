@@ -7,7 +7,7 @@ use net_route::{Handle as RouteHandle, Route};
 use thiserror::Error;
 use tokio::sync::RwLock;
 use tun_rs::{AsyncDevice, DeviceBuilder};
-use yggdrasil_address::{Address, Subnet};
+use yggdrasil_address::{Address, NETWORK_PREFIX, Subnet};
 
 /// TUN adapter errors.
 #[derive(Debug, Error)]
@@ -38,6 +38,17 @@ impl Default for TunConfig {
             mtu: 65535,
         }
     }
+}
+
+const ROUTE_METRIC: u32 = 256;
+
+fn global_route(if_index: u32) -> Route {
+    let (network, bits) = NETWORK_PREFIX;
+    let route = Route::new(IpAddr::V6(network), bits).with_ifindex(if_index);
+    // Match the kernel's default metric for on-link routes.
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    let route = route.with_metric(ROUTE_METRIC);
+    route
 }
 
 /// TUN adapter for the Yggdrasil network.
@@ -98,15 +109,7 @@ impl TunAdapter {
         // Configure IPv6 address - /128 for the node address
         builder = builder.ipv6(ipv6_addr, 128u8);
 
-        // Add the subnet address with /64 prefix
-        // The subnet is the first 8 bytes, we need to construct the full address
-        let subnet_bytes = self.subnet.as_bytes();
-        let mut full_subnet = [0u8; 16];
-        full_subnet[..8].copy_from_slice(subnet_bytes);
-        let subnet_ipv6 = Ipv6Addr::from(full_subnet);
-
-        // Add route for the subnet
-        builder = builder.ipv6(subnet_ipv6, 64u8);
+        builder = builder.ipv6(self.subnet.network(), Subnet::PREFIX_LEN);
 
         // Set MTU
         builder = builder.mtu(self.config.mtu);
@@ -126,16 +129,7 @@ impl TunAdapter {
         let if_name = device.name().map_err(TunError::Io)?;
         let if_index = device.if_index().map_err(TunError::Io)?;
 
-        // Install global Yggdrasil route 200::/7 via the TUN interface
-        let mut route = Route::new(IpAddr::V6(Ipv6Addr::new(0x0200, 0, 0, 0, 0, 0, 0, 0)), 7u8)
-            .with_ifindex(if_index);
-
-        #[cfg(any(target_os = "windows", target_os = "linux"))]
-        {
-            // Match the kernel's default metric for on-link routes
-            route = route.with_metric(256);
-        }
-
+        let route = global_route(if_index);
         let route_handle = RouteHandle::new().map_err(|e| {
             TunError::Device(format!(
                 "failed to initialize routing handle for TUN route: {}",
@@ -149,15 +143,15 @@ impl TunAdapter {
             Ok(()) => {
                 installed_route = Some(route.clone());
                 tracing::info!(
-                    dest = "200::/7",
+                    dest = %format_args!("{}/{}", route.destination, route.prefix),
                     if_index,
-                    metric = 256u32,
+                    metric = ROUTE_METRIC,
                     "Added global Yggdrasil route via TUN"
                 );
             }
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
                 tracing::debug!(
-                    dest = "200::/7",
+                    dest = %format_args!("{}/{}", route.destination, route.prefix),
                     if_index,
                     "Global Yggdrasil route already exists"
                 );
@@ -198,7 +192,7 @@ impl TunAdapter {
                     if let Err(e) = handle.delete(&route).await {
                         tracing::warn!(
                             error = %e,
-                            dest = "200::/7",
+                            dest = %format_args!("{}/{}", route.destination, route.prefix),
                             "Failed to remove global Yggdrasil route"
                         );
                     }
@@ -206,7 +200,7 @@ impl TunAdapter {
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        dest = "200::/7",
+                        dest = %format_args!("{}/{}", route.destination, route.prefix),
                         "Failed to initialize routing handle to remove global route"
                     );
                 }
@@ -255,5 +249,21 @@ impl TunAdapter {
     /// Get the subnet.
     pub fn subnet(&self) -> &Subnet {
         &self.subnet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_route_is_on_link_and_covers_both_network_prefixes() {
+        let route = global_route(17);
+        assert_eq!(route.destination, "200::".parse::<IpAddr>().unwrap());
+        assert_eq!(route.prefix, 7);
+        assert_eq!(route.ifindex, Some(17));
+        assert_eq!(route.gateway, None);
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert_eq!(route.metric, Some(256));
     }
 }

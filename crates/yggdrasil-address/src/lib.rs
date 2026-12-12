@@ -14,11 +14,29 @@
 //!
 //! Subnets use the same format but set the last bit of the prefix to 1 (`0x03`).
 
+use std::net::Ipv6Addr;
 use yggdrasil_types::{PublicKey, sizes::PUBLIC_KEY_SIZE};
 
 /// The address prefix used by Yggdrasil.
 /// The current implementation uses `0x02` for addresses.
 pub const ADDRESS_PREFIX: [u8; 1] = [0x02];
+const SUBNET_FLAG: u8 = 1;
+const SUBNET_PREFIX: u8 = ADDRESS_PREFIX[0] | SUBNET_FLAG;
+
+/// Network and prefix length covering both node and routed subnet addresses.
+pub const NETWORK_PREFIX: (Ipv6Addr, u8) = (
+    Ipv6Addr::new(
+        u16::from_be_bytes([ADDRESS_PREFIX[0], 0]),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ),
+    7,
+);
 
 /// An IPv6 address in the Yggdrasil address range.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -42,13 +60,20 @@ impl Address {
 
     /// Returns true if this address falls within the range used by nodes in the network.
     pub fn is_valid(&self) -> bool {
-        let prefix = ADDRESS_PREFIX;
-        for (i, &p) in prefix.iter().enumerate() {
-            if self.0[i] != p {
-                return false;
-            }
-        }
-        true
+        self.0[0] == ADDRESS_PREFIX[0]
+    }
+
+    /// Check membership in the whole network, including routed subnets.
+    pub fn is_in_network(&self) -> bool {
+        self.0[0] & !SUBNET_FLAG == ADDRESS_PREFIX[0]
+    }
+
+    /// Derive the routed subnet from the node's address.
+    pub fn subnet(&self) -> Subnet {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&self.0[..8]);
+        bytes[0] |= SUBNET_FLAG;
+        Subnet(bytes)
     }
 
     /// Get the partial public key that can be reconstructed from this address.
@@ -77,22 +102,27 @@ impl Address {
 
     /// Convert to a standard IPv6 address format string.
     pub fn to_ipv6_string(&self) -> String {
-        let mut parts = Vec::with_capacity(8);
-        for i in 0..8 {
-            let word = u16::from_be_bytes([self.0[i * 2], self.0[i * 2 + 1]]);
-            parts.push(format!("{:x}", word));
-        }
-        parts.join(":")
+        self.to_string()
     }
 }
 
 impl std::fmt::Display for Address {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_ipv6_string())
+        // The public text format keeps all eight groups, including zeroes.
+        for (i, word) in Ipv6Addr::from(self.0).segments().iter().enumerate() {
+            if i != 0 {
+                f.write_str(":")?;
+            }
+            write!(f, "{word:x}")?;
+        }
+        Ok(())
     }
 }
 
 impl Subnet {
+    /// Number of bits in a routed subnet.
+    pub const PREFIX_LEN: u8 = 64;
+
     /// Create a subnet from raw bytes.
     pub fn from_bytes(bytes: [u8; 8]) -> Self {
         Self(bytes)
@@ -106,36 +136,35 @@ impl Subnet {
 
     /// Returns true if this subnet falls within the range usable by the network.
     pub fn is_valid(&self) -> bool {
-        let prefix = ADDRESS_PREFIX;
-        let len = prefix.len();
-        for (i, &p) in prefix[..len - 1].iter().enumerate() {
-            if self.0[i] != p {
-                return false;
-            }
-        }
-        // Last byte of prefix should have the subnet bit set
-        self.0[len - 1] == prefix[len - 1] | 0x01
+        self.0[0] == SUBNET_PREFIX
+    }
+
+    /// IPv6 network address with the host portion set to zero.
+    pub fn network(&self) -> Ipv6Addr {
+        let mut bytes = [0; 16];
+        bytes[..8].copy_from_slice(&self.0);
+        Ipv6Addr::from(bytes)
     }
 
     /// Get the partial public key that can be reconstructed from this subnet.
     pub fn get_key(&self) -> PublicKey {
-        let mut addr_bytes = [0u8; 16];
-        addr_bytes[..8].copy_from_slice(&self.0);
-        Address::from_bytes(addr_bytes).get_key()
+        Address(self.network().octets()).get_key()
     }
 
     /// Convert to a subnet string format (CIDR notation).
     pub fn to_cidr_string(&self) -> String {
-        let mut addr_bytes = [0u8; 16];
-        addr_bytes[..8].copy_from_slice(&self.0);
-        let addr = Address::from_bytes(addr_bytes);
-        format!("{}/64", addr.to_ipv6_string())
+        self.to_string()
     }
 }
 
 impl std::fmt::Display for Subnet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_cidr_string())
+        write!(
+            f,
+            "{}/{}",
+            Address(self.network().octets()),
+            Self::PREFIX_LEN
+        )
     }
 }
 
@@ -176,16 +205,7 @@ pub fn addr_for_key(public_key: &PublicKey) -> Option<Address> {
 /// The subnet is derived the same way as the address, but with the last bit
 /// of the prefix set to 1 to indicate it's a subnet rather than an address.
 pub fn subnet_for_key(public_key: &PublicKey) -> Option<Subnet> {
-    let addr = addr_for_key(public_key)?;
-
-    let mut subnet = [0u8; 8];
-    subnet.copy_from_slice(&addr.0[..8]);
-
-    // Set the subnet bit (last bit of prefix)
-    let prefix = ADDRESS_PREFIX;
-    subnet[prefix.len() - 1] |= 0x01;
-
-    Some(Subnet(subnet))
+    addr_for_key(public_key).map(|address| address.subnet())
 }
 
 #[cfg(test)]
@@ -292,5 +312,38 @@ mod tests {
         assert_eq!(addr_for_key(&key.into()).unwrap().0, expected);
         expected[1] = 0;
         assert_eq!(addr_for_key(&PublicKey::default()).unwrap().0, expected);
+    }
+
+    #[test]
+    fn routed_prefix_covers_exactly_the_two_address_kinds() {
+        let (network, bits) = NETWORK_PREFIX;
+        assert_eq!(network, "200::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(bits, 7);
+        assert_eq!(Subnet::PREFIX_LEN, 64);
+        let mask = u128::MAX << (128 - bits);
+        for first in 0..=u8::MAX {
+            let mut raw = [0x57; 16];
+            raw[0] = first;
+            let addr = Address::from_bytes(raw);
+            let subnet = Subnet::from_bytes(raw[..8].try_into().unwrap());
+            assert_eq!(addr.is_valid(), first == 2);
+            assert_eq!(subnet.is_valid(), first == 3);
+            assert_eq!(addr.is_in_network(), addr.is_valid() || subnet.is_valid());
+            assert_eq!(
+                addr.is_in_network(),
+                u128::from_be_bytes(raw) & mask == u128::from(network)
+            );
+        }
+    }
+
+    #[test]
+    fn network_address_and_text_keep_the_zero_host_bits() {
+        let addr = Address::from_bytes([2, 1, 0, 2, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 9]);
+        assert_eq!(addr.to_ipv6_string(), "201:2:0:4:0:0:0:9");
+        assert_eq!(
+            addr.subnet().network(),
+            "301:2:0:4::".parse::<Ipv6Addr>().unwrap()
+        );
+        assert_eq!(addr.subnet().to_cidr_string(), "301:2:0:4:0:0:0:0/64");
     }
 }

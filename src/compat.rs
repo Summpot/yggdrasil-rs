@@ -113,7 +113,7 @@ impl<'a> Options<'a> {
             }
             Action::Subnet => {
                 if let Some(subnet) = yggdrasil_address::subnet_for_key(&key) {
-                    println!("{subnet}/64");
+                    println!("{}", config_commands::subnet_output(subnet));
                 }
             }
             Action::PublicKey => println!("{}", hex::encode(key.as_bytes())),
