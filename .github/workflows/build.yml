@@ -253,6 +253,13 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ runner.arch }}-${{ matrix.target }}-cargo-test-
 
+      - name: Check each crate without features from other workspace members
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          for manifest in crates/*/Cargo.toml; do
+            cargo check --locked --all-targets --manifest-path "$manifest"
+          done
+
       - name: Run tests (non-Unix)
         if: runner.os == 'Windows'
         env:

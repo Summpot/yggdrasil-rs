@@ -14,7 +14,7 @@ curve25519-dalek.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 serde = { workspace = true, optional = true }
-rand_core.workspace = true
+rand_core = { workspace = true, features = ["getrandom"] }
 
 [features]
 default = []

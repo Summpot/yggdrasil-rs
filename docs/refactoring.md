@@ -38,7 +38,12 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
 ## Queue and decisions
 
 - [x] Inventory dependencies, baseline CLI and public API, pin config CLI outputs.
-- [ ] Keep secrets out of diagnostics and consolidate key export and defaults.
+- [x] Redact credentials and traffic keys. A trace capture failed before redaction
+  and passed afterwards with a two-manager encrypted round trip.
+- [x] Declare the OS randomness feature at its use in types. Standalone Linux
+  checks previously failed in address, config, multicast, tun, types and wire.
+  CI checks each crate with its own default features.
+- [ ] Consolidate key export and defaults.
 - [ ] Unify wire/session rules and pending response ownership.
 - [ ] Separate admin transport, dispatch and response contracts.
 - [ ] Isolate link, routing, discovery and TUN changes from daemon orchestration.
