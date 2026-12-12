@@ -93,3 +93,61 @@ async fn first_packet_waits_for_ack_and_replay_never_reaches_tun() {
     assert!(ab.try_recv().is_err());
     assert!(ba.try_recv().is_err());
 }
+
+// Advertise the direct peer as our child. Another destination is below it.
+#[tokio::test]
+async fn signed_path_releases_one_cached_packet_and_forwarding_lowers_the_watermark() {
+    use yggdrasil_wire::{PathNotify, PathNotifyInfo, RouterAnnounce, RouterSigReq, RouterSigRes};
+
+    let root = node();
+    let relay = PrivateKey::generate();
+    let peer = relay.public_key();
+    let child = PrivateKey::generate();
+    let dest = child.public_key();
+    let me = *root.core().public_key();
+    let mut rx = connect(&root, peer).await;
+    let res = RouterSigRes::signed(RouterSigReq::new(1, 2), 1, &peer, root.core().private_key());
+    let ann = RouterAnnounce {
+        key: peer,
+        parent: me,
+        sig: relay.sign(&res.bytes_for_sig(&peer, &me)),
+        sig_res: res,
+    };
+    assert!(root.router.write().handle_announce(&peer, &ann));
+
+    let path = vec![1, 7];
+    let mut info = PathNotifyInfo {
+        seq: 12,
+        path: path.clone(),
+        sig: Default::default(),
+    };
+    info.sign(&child);
+    let notify = PathNotify {
+        path: vec![],
+        source: dest,
+        dest: me,
+        watermark: u64::MAX,
+        info,
+    };
+    let data = vec![SessionType::Traffic as u8, 3, 4];
+    root.send_encrypted_payload(dest, data.clone());
+    let mut forged = notify.clone();
+    forged.info.path[1] = 8;
+    root.forward_path_notify(forged);
+    assert!(rx.try_recv().is_err());
+    assert!(root.router.read().get_pathfinder_path(&dest).is_none());
+
+    root.forward_path_notify(notify.clone());
+    let traffic = take(&mut rx, SessionType::Traffic);
+    assert_eq!(traffic.path, path);
+    assert_eq!(traffic.source, me);
+    assert_eq!(traffic.dest, dest);
+    assert_eq!(traffic.payload, data);
+    assert_eq!(traffic.watermark, 2);
+
+    root.forward_path_notify(notify);
+    root.forward_traffic(traffic.clone());
+    assert!(rx.try_recv().is_err(), "replay or loop forwarded");
+    root.send_encrypted_payload(dest, data);
+    assert_eq!(take(&mut rx, SessionType::Traffic), traffic);
+}

@@ -14,7 +14,7 @@ pub(super) struct Updates {
     pub blooms: Vec<Targeted<Vec<u8>>>,
 }
 
-fn encode(kind: WirePacketType, message: &impl WireEncode) -> Option<OutgoingPacket> {
+pub(super) fn encode(kind: WirePacketType, message: &impl WireEncode) -> Option<OutgoingPacket> {
     let mut payload = Vec::new();
     if let Err(error) = message.wire_encode(&mut payload) {
         debug!(?kind, %error, "Failed to encode peer packet");
@@ -68,6 +68,11 @@ pub(super) fn best_effort(
     let Some(packet) = encode(kind, message) else {
         return;
     };
+    try_send(tx, peer, packet);
+}
+
+pub(super) fn try_send(tx: &mpsc::Sender<OutgoingPacket>, peer: PublicKey, packet: OutgoingPacket) {
+    let kind = packet.packet_type;
     match tx.try_send(packet) {
         Ok(()) => {}
         Err(TrySendError::Full(_)) => {
