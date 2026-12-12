@@ -27,6 +27,10 @@ pub struct SocksTarget {
 /// Parse a `socks://` or `sockstls://` URI.
 pub fn parse_socks_uri(uri: &str) -> Result<SocksTarget, LinkError> {
     let parsed = Url::parse(uri).map_err(|e| LinkError::Protocol(e.to_string()))?;
+    parse_socks_url(&parsed)
+}
+
+pub(crate) fn parse_socks_url(parsed: &Url) -> Result<SocksTarget, LinkError> {
     let scheme = parsed.scheme();
     if scheme != "socks" && scheme != "sockstls" {
         return Err(LinkError::Protocol(format!(
@@ -226,7 +230,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 
     #[test]
     fn parse_socks_basic() {

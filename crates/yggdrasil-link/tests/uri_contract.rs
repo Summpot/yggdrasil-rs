@@ -1,0 +1,116 @@
+//! URI behavior shared by config peers, admin mutations and the listener factory.
+use std::{sync::Arc, time::Duration};
+
+use yggdrasil_link::{LinkError, LinkType, Links, parse_link_uri_options};
+use yggdrasil_types::PrivateKey;
+
+#[test]
+fn options_keep_query_order_and_url_decoding() {
+    let hex = |byte: u8| hex::encode([byte; 32]);
+    let uri = format!(
+        "tcp://127.0.0.1:123?priority=255&priority=0&password=old&password=a+b%26c%3D%2B&\
+         sni=first&sni=127.0.0.2&origin=a&origin=b&key={}&unknown=ok&key={}&maxbackoff=0.125m",
+        hex(1),
+        hex(2)
+    );
+    let opts = parse_link_uri_options(&uri).unwrap();
+    assert_eq!(opts.password, b"a b&c=+");
+    assert_eq!(opts.priority, 0);
+    assert_eq!(opts.origin.as_deref(), Some("b"));
+    assert_eq!(opts.tls_sni.as_deref(), Some("first"));
+    assert_eq!(opts.max_backoff, Duration::from_millis(7500));
+    assert_eq!(opts.pinned_keys.len(), 2);
+    assert_eq!(opts.pinned_keys[0].as_bytes(), &[1; 32]);
+    assert_eq!(opts.pinned_keys[1].as_bytes(), &[2; 32]);
+}
+
+#[test]
+fn option_limits_apply_after_decoding() {
+    let parse = |query: &str| parse_link_uri_options(&format!("tls://127.0.0.1:1?{query}"));
+    assert!(parse(&format!("password={}", "%40".repeat(64))).is_ok());
+    assert!(matches!(
+        parse(&format!("password={}", "%40".repeat(65))),
+        Err(LinkError::PasswordInvalid)
+    ));
+    assert!(matches!(
+        parse("priority=256&priority=1"),
+        Err(LinkError::PriorityInvalid)
+    ));
+    assert!(matches!(parse("key=AB"), Err(LinkError::PinnedKeyInvalid)));
+    assert_eq!(
+        parse("maxbackoff=5000ms").unwrap().max_backoff,
+        Duration::from_secs(5)
+    );
+    assert!(parse("sni=127.0.0.1").unwrap().tls_sni.is_none());
+}
+
+#[test]
+fn finite_backoff_outside_duration_range_is_invalid() {
+    assert!(matches!(
+        parse_link_uri_options("tcp://127.0.0.1:1?maxbackoff=18446744073709551616s"),
+        Err(LinkError::MaxBackoffInvalid)
+    ));
+}
+
+#[tokio::test]
+async fn listen_accepts_mixed_case_but_dial_uses_original_scheme() {
+    let (links, _rx) = Links::new(PrivateKey::generate());
+    let links = Arc::new(links);
+    links.start().await.unwrap();
+    let uri = "TcP://127.0.0.1:0?priority=2";
+    let port = links.listen_uri(uri).await.unwrap();
+    assert_ne!(port, 0);
+    let err = links
+        .connect_uri(uri, "", LinkType::Persistent, 0, &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, LinkError::Protocol(message) if message == "unsupported protocol: TcP"));
+    links.stop();
+}
+
+#[tokio::test]
+async fn uri_overrides_nonempty_credentials_and_nonzero_priority_only() {
+    for (params, password, expected) in [
+        ("password=&priority=0", b"one".as_slice(), 8),
+        ("password=one&priority=4", b"two", 4),
+    ] {
+        let (a, mut inbound) = Links::new(PrivateKey::generate());
+        let (b, mut outbound) = Links::new(PrivateKey::generate());
+        let a = Arc::new(a);
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let port = a
+            .listen_uri("tcp://127.0.0.1:0?password=one&priority=2")
+            .await
+            .unwrap();
+        let uri = format!("tcp://127.0.0.1:{port}?{params}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            b.connect_uri(&uri, "", LinkType::Persistent, 8, password)
+                .await
+                .unwrap();
+            assert_eq!(inbound.recv().await.unwrap().priority, expected);
+            assert_eq!(outbound.recv().await.unwrap().priority, expected);
+            assert_eq!(b.get_links()[0].info.uri, uri);
+        })
+        .await
+        .unwrap();
+        a.stop();
+        b.stop();
+    }
+}
+
+#[tokio::test]
+async fn a_url_inside_the_query_cannot_be_mistaken_for_a_scheme() {
+    let (links, _rx) = Links::new(PrivateKey::generate());
+    let links = Arc::new(links);
+    let uri = "tcp:host?password=redacted&origin=http://example";
+    for result in [
+        links.listen_uri(uri).await.unwrap_err(),
+        links
+            .connect_uri(uri, "", LinkType::Persistent, 0, &[])
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(!result.to_string().contains("redacted"));
+    }
+}

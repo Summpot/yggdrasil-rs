@@ -7,7 +7,7 @@
 //! - Peer connection lifecycle management
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, SocketAddrV6, ToSocketAddrs};
+use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -23,12 +23,16 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, trace, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
+mod uri;
+use uri::PeerUri;
+pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
+
 use crate::LinkError;
-use crate::link::endpoint_for_log;
 use crate::handshake::perform_handshake;
+use crate::link::endpoint_for_log;
 use crate::peer_handler::{OutgoingPacket, PeerEvent, PeerHandler, create_peer_channels};
 use crate::quic::{create_client_endpoint, create_server_endpoint};
-use crate::socks::{parse_socks_uri, socks5_dial};
+use crate::socks::{parse_socks_url, socks5_dial};
 use crate::stream::QuicBiStream;
 use crate::tls::{create_insecure_client_config, create_server_config};
 use crate::websocket::{accept_ygg_websocket_or_health, connect_ygg_websocket};
@@ -260,12 +264,7 @@ impl Links {
     /// Remove a connection from the internal state and mark it as disconnected.
     /// For ephemeral or incoming links we drop the entire entry so it no longer
     /// appears in peer listings.
-    pub fn cleanup_connection(
-        &self,
-        key: &PublicKey,
-        peer_port: PeerPort,
-        error: Option<String>,
-    ) {
+    pub fn cleanup_connection(&self, key: &PublicKey, peer_port: PeerPort, error: Option<String>) {
         let mut links = self.links.write();
         let mut to_remove = Vec::new();
 
@@ -348,9 +347,7 @@ impl Links {
         Ok(())
     }
 
-    fn tls_identity(
-        &self,
-    ) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), LinkError> {
+    fn tls_identity(&self) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), LinkError> {
         let cert = self
             .tls_cert
             .read()
@@ -450,34 +447,32 @@ impl Links {
     /// Start a listener from a Listen URI such as `tls://[::]:0?password=secret`.
     /// Password and priority are validated before the socket is opened.
     pub async fn listen_uri(self: &Arc<Self>, uri: &str) -> Result<u16, LinkError> {
-        if uri.trim().is_empty() {
-            return Err(LinkError::EmptyUri);
-        }
-        let protocol = uri_scheme(uri);
-        let options = parse_link_uri_options(uri)?;
+        let endpoint = PeerUri::parse(uri)?;
+        let protocol = endpoint.scheme()?.to_ascii_lowercase();
+        let options = &endpoint.options;
         let port = match protocol.as_str() {
             "tls" => {
-                let socket = resolve_uri_socket(uri)?;
+                let socket = endpoint.resolve()?;
                 self.listen(socket, "", &options.password).await?
             }
             "tcp" => {
-                let socket = resolve_uri_socket(uri)?;
-                self.listen_tcp(socket, &options).await?
+                let socket = endpoint.resolve()?;
+                self.listen_tcp(socket, options).await?
             }
             "quic" => {
-                let socket = resolve_uri_socket(uri)?;
-                self.listen_quic(socket, &options).await?
+                let socket = endpoint.resolve()?;
+                self.listen_quic(socket, options).await?
             }
             "ws" => {
-                let socket = resolve_uri_socket(uri)?;
-                self.listen_ws(socket, false, &options).await?
+                let socket = endpoint.resolve()?;
+                self.listen_ws(socket, false, options).await?
             }
             "wss" => {
-                let socket = resolve_uri_socket(uri)?;
-                self.listen_ws(socket, true, &options).await?
+                let socket = endpoint.resolve()?;
+                self.listen_ws(socket, true, options).await?
             }
             #[cfg(unix)]
-            "unix" => self.listen_unix(uri, &options).await?,
+            "unix" => self.listen_unix(&endpoint).await?,
             "socks" | "sockstls" => {
                 return Err(LinkError::Protocol(
                     "SOCKS listener not supported".to_string(),
@@ -597,9 +592,10 @@ impl Links {
                             let result = async {
                                 let local_addr = stream.local_addr()?;
                                 if let Some(acceptor) = acceptor {
-                                    let tls = acceptor.accept(stream).await.map_err(|e| {
-                                        LinkError::Tls(e.to_string())
-                                    })?;
+                                    let tls = acceptor
+                                        .accept(stream)
+                                        .await
+                                        .map_err(|e| LinkError::Tls(e.to_string()))?;
                                     match accept_ygg_websocket_or_health(tls).await? {
                                         Some(ws) => links
                                             .adopt_stream(
@@ -686,19 +682,19 @@ impl Links {
                 let local_addr = local_addr;
                 tokio::spawn(async move {
                     let result = async {
-                        let conn = incoming.await.map_err(|e| {
-                            LinkError::Protocol(format!("QUIC accept failed: {e}"))
-                        })?;
+                        let conn = incoming
+                            .await
+                            .map_err(|e| LinkError::Protocol(format!("QUIC accept failed: {e}")))?;
                         let remote_addr = conn.remote_address();
-                        let (send, recv) = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            conn.accept_bi(),
-                        )
-                        .await
-                        .map_err(|_| LinkError::Timeout)?
-                        .map_err(|e| {
-                            LinkError::Protocol(format!("failed to accept QUIC stream: {e}"))
-                        })?;
+                        let (send, recv) =
+                            tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
+                                .await
+                                .map_err(|_| LinkError::Timeout)?
+                                .map_err(|e| {
+                                    LinkError::Protocol(format!(
+                                        "failed to accept QUIC stream: {e}"
+                                    ))
+                                })?;
                         let stream = QuicBiStream::new(send, recv, conn, None);
                         links
                             .adopt_stream(
@@ -731,16 +727,14 @@ impl Links {
     }
 
     #[cfg(unix)]
-    async fn listen_unix(
-        self: &Arc<Self>,
-        uri: &str,
-        options: &LinkUriOptions,
-    ) -> Result<u16, LinkError> {
+    async fn listen_unix(self: &Arc<Self>, endpoint: &PeerUri) -> Result<u16, LinkError> {
         if !self.is_running() {
             return Err(LinkError::Protocol("not started".to_string()));
         }
-        let path = unix_path_from_uri(uri)?;
-        let listener = crate::unix::bind_listener(std::path::Path::new(&path))?;
+        let uri = &endpoint.raw;
+        let options = &endpoint.options;
+        let path = endpoint.unix_path()?;
+        let listener = crate::unix::bind_listener(std::path::Path::new(path))?;
         info!(path = %path, "Unix listener started");
 
         let links = Arc::clone(self);
@@ -782,7 +776,7 @@ impl Links {
                 }
             }
         });
-        self.register_listener_task(&[uri, &path], &handle);
+        self.register_listener_task(&[uri, path], &handle);
         Ok(0)
     }
 
@@ -968,12 +962,8 @@ impl Links {
 
     /// Keep retrying a configured peer with exponential backoff, matching Go.
     pub fn spawn_persistent_peer(self: &Arc<Self>, uri: String, sintf: String) {
-        if uri.trim().is_empty() {
-            warn!("ignoring empty persistent peer URI");
-            return;
-        }
-        let options = match parse_link_uri_options(&uri) {
-            Ok(options) => options,
+        let endpoint = match PeerUri::parse(uri.as_str()) {
+            Ok(endpoint) => endpoint,
             Err(e) => {
                 warn!(uri = %endpoint_for_log(&uri), error = %e, "Invalid persistent peer URI");
                 return;
@@ -985,7 +975,7 @@ impl Links {
                 uri: uri.clone(),
                 sintf: sintf.clone(),
                 link_type: LinkType::Persistent,
-                protocol: uri_scheme(&uri),
+                protocol: endpoint.url.scheme().to_owned(),
                 conn: None,
                 last_error: None,
                 last_error_time: None,
@@ -998,16 +988,7 @@ impl Links {
                 if !links.is_running() {
                     break;
                 }
-                match links
-                    .connect_uri(
-                        &uri,
-                        &sintf,
-                        LinkType::Persistent,
-                        options.priority,
-                        &options.password,
-                    )
-                    .await
-                {
+                match links.dial(&endpoint, &sintf, LinkType::Persistent).await {
                     Ok(key) => {
                         backoff = Duration::from_secs(2);
                         while links.is_running() && links.has_active_connection(&key) {
@@ -1037,7 +1018,7 @@ impl Links {
                         }
                         debug!(uri = %endpoint_for_log(&uri), error = %e, "Persistent peer connect failed");
                         tokio::time::sleep(backoff).await;
-                        backoff = backoff.saturating_mul(2).min(options.max_backoff);
+                        backoff = backoff.saturating_mul(2).min(endpoint.options.max_backoff);
                     }
                 }
             }
@@ -1191,47 +1172,38 @@ impl Links {
         priority: u8,
         password: &[u8],
     ) -> Result<PublicKey, LinkError> {
-        if uri.trim().is_empty() {
-            return Err(LinkError::EmptyUri);
-        }
+        let mut endpoint = PeerUri::parse(uri)?;
+        endpoint.apply_defaults(priority, password);
+        self.dial(&endpoint, sintf, link_type).await
+    }
 
-        let options = parse_link_uri_options(uri)?;
-        let priority = if options.priority != 0 {
-            options.priority
-        } else {
-            priority
-        };
-        let password = if !options.password.is_empty() {
-            options.password.clone()
-        } else {
-            password.to_vec()
-        };
-
-        // Parse protocol scheme
-        let protocol = if let Some(scheme_end) = uri.find("://") {
-            &uri[..scheme_end]
-        } else {
-            return Err(LinkError::Protocol(
-                "URI missing protocol scheme (e.g., tls://)".to_string(),
-            ));
-        };
-
+    async fn dial(
+        &self,
+        endpoint: &PeerUri,
+        sintf: &str,
+        link_type: LinkType,
+    ) -> Result<PublicKey, LinkError> {
+        let uri = &endpoint.raw;
+        let options = &endpoint.options;
+        let priority = options.priority;
+        let password = &options.password;
+        let protocol = endpoint.scheme()?;
         match protocol {
             "tls" => {
-                let socket = resolve_uri_socket(uri)?;
+                let socket = endpoint.resolve()?;
                 self.connect_with_uri(
                     uri,
                     socket,
                     sintf,
                     link_type,
                     priority,
-                    &password,
+                    password,
                     options.tls_sni.as_deref(),
                 )
                 .await
             }
             "tcp" => {
-                let socket = resolve_uri_socket(uri)?;
+                let socket = endpoint.resolve()?;
                 let (stream, remote_addr, local_addr) = dial_tcp_on(socket, sintf).await?;
                 self.adopt_stream(
                     stream,
@@ -1242,7 +1214,7 @@ impl Links {
                     sintf,
                     link_type,
                     priority,
-                    &password,
+                    password,
                     true,
                 )
                 .await
@@ -1250,32 +1222,67 @@ impl Links {
             "quic" => {
                 self.connect_quic(
                     uri,
-                    resolve_uri_socket(uri)?,
+                    endpoint.resolve()?,
                     sintf,
                     link_type,
                     priority,
-                    &password,
+                    password,
                     options.tls_sni.as_deref(),
                 )
                 .await
             }
             "ws" => {
-                self.connect_ws(uri, false, sintf, link_type, priority, &password, options.origin.as_deref())
-                    .await
+                self.connect_ws(
+                    endpoint,
+                    false,
+                    sintf,
+                    link_type,
+                    priority,
+                    password,
+                    options.origin.as_deref(),
+                )
+                .await
             }
             "wss" => {
-                self.connect_ws(uri, true, sintf, link_type, priority, &password, options.origin.as_deref())
-                    .await
+                self.connect_ws(
+                    endpoint,
+                    true,
+                    sintf,
+                    link_type,
+                    priority,
+                    password,
+                    options.origin.as_deref(),
+                )
+                .await
             }
             #[cfg(unix)]
-            "unix" => self.connect_unix(uri, sintf, link_type, priority, &password).await,
-            "socks" => {
-                self.connect_socks(uri, false, sintf, link_type, priority, &password, options.tls_sni.as_deref())
+            "unix" => {
+                self.connect_unix(endpoint, sintf, link_type, priority, password)
                     .await
             }
+            "socks" => {
+                self.connect_socks(
+                    endpoint,
+                    false,
+                    sintf,
+                    link_type,
+                    priority,
+                    password,
+                    options.tls_sni.as_deref(),
+                )
+                .await
+            }
             "sockstls" => {
-                self.connect_socks(uri, true, sintf, link_type, priority, &password, options.tls_sni.as_deref())
-                    .await
+                self.connect_socks(
+                    endpoint,
+                    true,
+                    sintf,
+                    link_type,
+                    priority,
+                    password,
+                    options.tls_sni.as_deref(),
+                )
+                .await
             }
             _ => Err(LinkError::Protocol(format!(
                 "unsupported protocol: {}",
@@ -1330,7 +1337,7 @@ impl Links {
 
     async fn connect_ws(
         &self,
-        uri: &str,
+        endpoint: &PeerUri,
         secure: bool,
         sintf: &str,
         link_type: LinkType,
@@ -1338,7 +1345,8 @@ impl Links {
         password: &[u8],
         origin: Option<&str>,
     ) -> Result<PublicKey, LinkError> {
-        let addr = resolve_uri_socket(uri)?;
+        let uri = &endpoint.raw;
+        let addr = endpoint.resolve()?;
         let (tcp, remote_addr, local_addr) = dial_tcp_on(addr, sintf).await?;
         let protocol = if secure { "wss" } else { "ws" };
         if secure {
@@ -1377,7 +1385,7 @@ impl Links {
 
     async fn connect_socks(
         &self,
-        uri: &str,
+        endpoint: &PeerUri,
         wrap_tls: bool,
         sintf: &str,
         link_type: LinkType,
@@ -1385,7 +1393,8 @@ impl Links {
         password: &[u8],
         sni: Option<&str>,
     ) -> Result<PublicKey, LinkError> {
-        let target = parse_socks_uri(uri)?;
+        let uri = &endpoint.raw;
+        let target = parse_socks_url(&endpoint.url)?;
         let stream = socks5_dial(&target).await?;
         let remote_addr = stream.peer_addr().unwrap_or(target.proxy);
         let local_addr = stream
@@ -1427,16 +1436,17 @@ impl Links {
     #[cfg(unix)]
     async fn connect_unix(
         &self,
-        uri: &str,
+        endpoint: &PeerUri,
         sintf: &str,
         link_type: LinkType,
         priority: u8,
         password: &[u8],
     ) -> Result<PublicKey, LinkError> {
-        let path = unix_path_from_uri(uri)?;
+        let uri = &endpoint.raw;
+        let path = endpoint.unix_path()?;
         let stream = tokio::time::timeout(
             Duration::from_secs(5),
-            tokio::net::UnixStream::connect(&path),
+            tokio::net::UnixStream::connect(path),
         )
         .await
         .map_err(|_| LinkError::Timeout)?
@@ -1700,104 +1710,6 @@ impl yggdrasil_multicast::ListenerFactory for LinksListenerFactory {
     }
 }
 
-/// Minimum `?maxbackoff=` duration accepted in a peering URI.
-pub const MINIMUM_BACKOFF: Duration = Duration::from_secs(5);
-
-/// Parsed query options from a peering or listen URI.
-#[derive(Debug, Clone)]
-pub struct LinkUriOptions {
-    pub priority: u8,
-    pub password: Vec<u8>,
-    pub max_backoff: Duration,
-    pub tls_sni: Option<String>,
-    pub origin: Option<String>,
-    /// Ed25519 keys from `?key=` that the remote must match after handshake.
-    pub pinned_keys: Vec<PublicKey>,
-}
-
-impl Default for LinkUriOptions {
-    fn default() -> Self {
-        Self {
-            priority: 0,
-            password: Vec::new(),
-            max_backoff: Duration::from_secs(1 << 12),
-            tls_sni: None,
-            origin: None,
-            pinned_keys: Vec::new(),
-        }
-    }
-}
-
-/// Parse URI query options used by Listen/Peers, matching yggdrasil-go.
-pub fn parse_link_uri_options(uri: &str) -> Result<LinkUriOptions, LinkError> {
-    let parsed = url::Url::parse(uri).map_err(|e| LinkError::Protocol(e.to_string()))?;
-    let mut options = LinkUriOptions::default();
-
-    for (key, value) in parsed.query_pairs() {
-        match key.as_ref() {
-            "priority" => {
-                options.priority = value
-                    .parse::<u8>()
-                    .map_err(|_| LinkError::PriorityInvalid)?;
-            }
-            "password" => {
-                if value.len() > 64 {
-                    return Err(LinkError::PasswordInvalid);
-                }
-                options.password = value.as_bytes().to_vec();
-            }
-            "maxbackoff" => {
-                let secs = parse_go_duration(&value)?;
-                if secs < MINIMUM_BACKOFF {
-                    return Err(LinkError::MaxBackoffInvalid);
-                }
-                options.max_backoff = secs;
-            }
-            "sni" => {
-                if value.parse::<std::net::IpAddr>().is_err() {
-                    options.tls_sni = Some(value.into_owned());
-                }
-            }
-            "origin" => {
-                options.origin = Some(value.into_owned());
-            }
-            "key" => {
-                let raw = hex::decode(value.trim()).map_err(|_| LinkError::PinnedKeyInvalid)?;
-                let pk = PublicKey::from_bytes(&raw).map_err(|_| LinkError::PinnedKeyInvalid)?;
-                options.pinned_keys.push(pk);
-            }
-            _ => {}
-        }
-    }
-
-    if options.tls_sni.is_none() {
-        if let Some(host) = parsed.host_str() {
-            if host.parse::<std::net::IpAddr>().is_err() {
-                options.tls_sni = Some(host.to_string());
-            }
-        }
-    }
-
-    Ok(options)
-}
-
-fn uri_scheme(uri: &str) -> String {
-    uri.split("://")
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-}
-
-fn resolve_uri_socket(uri: &str) -> Result<SocketAddr, LinkError> {
-    let host = host_port_from_uri(uri)?;
-    let mut addrs = host
-        .to_socket_addrs()
-        .map_err(|e| LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
-    addrs
-        .next()
-        .ok_or_else(|| LinkError::Protocol("URI did not resolve to an address".to_string()))
-}
-
 async fn dial_tcp_on(
     addr: SocketAddr,
     sintf: &str,
@@ -1808,9 +1720,7 @@ async fn dial_tcp_on(
             .map_err(|_| LinkError::Timeout)?
             .map_err(LinkError::Io)?
     } else {
-        let std_stream = tokio::task::block_in_place(|| {
-            bind_and_connect_tcp(addr, sintf)
-        })?;
+        let std_stream = tokio::task::block_in_place(|| bind_and_connect_tcp(addr, sintf))?;
         std_stream.set_nonblocking(true)?;
         TcpStream::from_std(std_stream)?
     };
@@ -1820,10 +1730,7 @@ async fn dial_tcp_on(
 }
 
 /// Apply InterfacePeers source-interface bind. No-op on Windows.
-pub fn apply_source_interface(
-    socket: &socket2::Socket,
-    iface: &str,
-) -> Result<(), LinkError> {
+pub fn apply_source_interface(socket: &socket2::Socket, iface: &str) -> Result<(), LinkError> {
     if iface.is_empty() {
         return Ok(());
     }
@@ -1900,68 +1807,8 @@ async fn dial_tls(
 }
 
 #[cfg(unix)]
-fn unix_path_from_uri(uri: &str) -> Result<String, LinkError> {
-    let parsed = url::Url::parse(uri).map_err(|e| LinkError::Protocol(e.to_string()))?;
-    let path = parsed.path();
-    if path.is_empty() {
-        return Err(LinkError::Protocol("unix URI missing path".to_string()));
-    }
-    Ok(path.to_string())
-}
-
-#[cfg(unix)]
 fn unix_placeholder_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 0))
-}
-
-fn host_port_from_uri(uri: &str) -> Result<String, LinkError> {
-    let parsed = url::Url::parse(uri).map_err(|e| LinkError::Protocol(e.to_string()))?;
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| LinkError::Protocol("URI missing host".to_string()))?;
-    let port = parsed.port().unwrap_or(0);
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    if host.contains(':') {
-        Ok(format!("[{}]:{}", host, port))
-    } else {
-        Ok(format!("{}:{}", host, port))
-    }
-}
-
-/// Parse Go-style duration strings such as `5s`, `1m`, `1h`.
-fn parse_go_duration(value: &str) -> Result<Duration, LinkError> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Err(LinkError::MaxBackoffInvalid);
-    }
-    let mut num_end = 0;
-    for (i, c) in value.char_indices() {
-        if c.is_ascii_digit() || c == '.' {
-            num_end = i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if num_end == 0 {
-        return Err(LinkError::MaxBackoffInvalid);
-    }
-    let n: f64 = value[..num_end]
-        .parse()
-        .map_err(|_| LinkError::MaxBackoffInvalid)?;
-    let unit = &value[num_end..];
-    let secs = match unit {
-        "ns" => n / 1_000_000_000.0,
-        "us" | "µs" => n / 1_000_000.0,
-        "ms" => n / 1_000.0,
-        "s" => n,
-        "m" => n * 60.0,
-        "h" => n * 3600.0,
-        _ => return Err(LinkError::MaxBackoffInvalid),
-    };
-    if !secs.is_finite() || secs < 0.0 {
-        return Err(LinkError::MaxBackoffInvalid);
-    }
-    Ok(Duration::from_secs_f64(secs))
 }
 
 #[cfg(test)]
@@ -1983,43 +1830,6 @@ mod tests {
 
         links.stop();
         assert!(!links.is_running());
-    }
-
-    #[test]
-    fn test_parse_link_uri_options() {
-        let options = parse_link_uri_options(
-            "tls://example.com:1234?priority=1&password=secret&maxbackoff=10s&sni=foo&origin=http://bar",
-        )
-        .unwrap();
-        assert_eq!(options.priority, 1);
-        assert_eq!(options.password, b"secret");
-        assert_eq!(options.max_backoff, Duration::from_secs(10));
-        assert_eq!(options.tls_sni.as_deref(), Some("foo"));
-        assert_eq!(options.origin.as_deref(), Some("http://bar"));
-    }
-
-    #[test]
-    fn test_sni_defaults_to_hostname() {
-        let options = parse_link_uri_options("tls://peer.example:1234").unwrap();
-        assert_eq!(options.tls_sni.as_deref(), Some("peer.example"));
-    }
-
-    #[test]
-    fn test_maxbackoff_below_minimum_is_rejected() {
-        let err = parse_link_uri_options("tls://example.com:1?maxbackoff=1s").unwrap_err();
-        assert!(matches!(err, LinkError::MaxBackoffInvalid));
-    }
-
-    #[test]
-    fn test_host_port_ignores_query() {
-        assert_eq!(
-            host_port_from_uri("tls://example.com:1234?password=x").unwrap(),
-            "example.com:1234"
-        );
-        assert_eq!(
-            host_port_from_uri("tls://[::1]:0?password=x").unwrap(),
-            "[::1]:0"
-        );
     }
 
     #[tokio::test]
@@ -2288,22 +2098,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_key_pins_ed25519() {
-        let pk = PrivateKey::generate().public_key();
-        let uri = format!("tcp://127.0.0.1:1?key={}", hex::encode(pk.as_bytes()));
-        let options = parse_link_uri_options(&uri).unwrap();
-        assert_eq!(options.pinned_keys, vec![pk]);
-        let err = parse_link_uri_options("tcp://127.0.0.1:1?key=zz").unwrap_err();
-        assert!(matches!(err, LinkError::PinnedKeyInvalid));
-    }
-
-    #[test]
     fn source_interface_bind_hook_covers_unix_and_empty() {
         assert!(source_interface_bind_needed("eth0"));
         assert!(!source_interface_bind_needed(""));
         let domain = socket2::Domain::IPV4;
-        let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-            .unwrap();
+        let socket =
+            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+                .unwrap();
         apply_source_interface(&socket, "").unwrap();
         #[cfg(unix)]
         {
@@ -2362,7 +2163,10 @@ mod tests {
         let (a, b, _rx_a, _rx_b) = started_pair().await;
         let listen = "tcp://127.0.0.1:0";
         let port = a.listen_uri(listen).await.unwrap();
-        assert!(a.stop_listener(listen), "stop_listener should match listen URI");
+        assert!(
+            a.stop_listener(listen),
+            "stop_listener should match listen URI"
+        );
         let connect = format!("tcp://127.0.0.1:{port}");
         let err = b
             .connect_uri(&connect, "", LinkType::Persistent, 0, &[])
