@@ -9,8 +9,8 @@ use yggdrasil_config::NodeConfig;
 use yggdrasil_session::SessionManager;
 use yggdrasil_types::{PrivateKey, PublicKey};
 
-use crate::nodeinfo::{NodeInfoHub, SessionSendFn};
 use crate::VERSION;
+use crate::nodeinfo::{NodeInfoHub, SessionSendFn};
 
 /// Configuration for the Core.
 #[derive(Debug, Clone)]
