@@ -10,11 +10,9 @@ description = "Link layer for the Yggdrasil network"
 [dependencies]
 yggdrasil-types.workspace = true
 yggdrasil-wire.workspace = true
-yggdrasil-crypto.workspace = true
 yggdrasil-address.workspace = true
 yggdrasil-multicast.workspace = true
-tokio.workspace = true
-tokio-util.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 parking_lot.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
@@ -33,6 +31,3 @@ tokio-tungstenite = { version = "0.28.0", features = ["native-tls"] }
 http = "1.4.0"
 pin-project-lite.workspace = true
 socket2.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true

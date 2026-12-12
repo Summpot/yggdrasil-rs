@@ -9,8 +9,7 @@ description = "Multicast peer discovery for the Yggdrasil network"
 
 [dependencies]
 yggdrasil-types.workspace = true
-yggdrasil-config.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 socket2.workspace = true
 network-interface = "2.0"
 regex.workspace = true
@@ -21,9 +20,3 @@ parking_lot.workspace = true
 hex.workspace = true
 rand.workspace = true
 async-trait.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
-
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true

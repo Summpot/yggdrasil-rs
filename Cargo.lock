@@ -2645,19 +2645,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tokio-util"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2efa149fe76073d6e8fd97ef4f4eca7b67f599660115591483572e406e165594"
-dependencies = [
- "bytes",
- "futures-core",
- "futures-sink",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "tracing"
 version = "0.1.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3417,11 +3404,9 @@ name = "yggdrasil"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "clap",
  "comfy-table",
  "dashmap",
- "futures",
  "hex",
  "libc",
  "parking_lot",
@@ -3434,11 +3419,9 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "url",
  "windows-sys 0.61.2",
  "yggdrasil-address",
  "yggdrasil-config",
- "yggdrasil-crypto",
  "yggdrasil-link",
  "yggdrasil-multicast",
  "yggdrasil-routing",
@@ -3473,16 +3456,12 @@ dependencies = [
 name = "yggdrasil-crypto"
 version = "0.1.0"
 dependencies = [
- "blake2",
  "crypto_box",
  "curve25519-dalek",
- "ed25519-dalek",
  "generic-array",
  "hex",
- "rand",
  "salsa20",
  "sha2",
- "thiserror 2.0.17",
  "typenum",
  "x25519-dalek",
  "xsalsa20poly1305",
@@ -3499,7 +3478,6 @@ dependencies = [
  "futures",
  "hex",
  "http",
- "libc",
  "parking_lot",
  "pin-project-lite",
  "quinn",
@@ -3511,11 +3489,9 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
- "tokio-util",
  "tracing",
  "url",
  "yggdrasil-address",
- "yggdrasil-crypto",
  "yggdrasil-multicast",
  "yggdrasil-types",
  "yggdrasil-wire",
@@ -3528,7 +3504,6 @@ dependencies = [
  "async-trait",
  "blake2",
  "hex",
- "libc",
  "network-interface",
  "parking_lot",
  "rand",
@@ -3537,8 +3512,6 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tracing",
- "windows-sys 0.61.2",
- "yggdrasil-config",
  "yggdrasil-types",
 ]
 
@@ -3546,13 +3519,9 @@ dependencies = [
 name = "yggdrasil-routing"
 version = "0.1.0"
 dependencies = [
- "dashmap",
- "parking_lot",
  "rand",
  "tokio",
- "tracing",
  "yggdrasil-address",
- "yggdrasil-crypto",
  "yggdrasil-types",
  "yggdrasil-wire",
 ]
@@ -3561,11 +3530,9 @@ dependencies = [
 name = "yggdrasil-session"
 version = "0.1.0"
 dependencies = [
- "dashmap",
  "hex",
  "parking_lot",
  "sha2",
- "tokio",
  "tracing",
  "yggdrasil-crypto",
  "yggdrasil-types",
@@ -3576,14 +3543,12 @@ dependencies = [
 name = "yggdrasil-tun"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "net-route",
  "thiserror 2.0.17",
  "tokio",
  "tracing",
  "tun-rs",
  "yggdrasil-address",
- "yggdrasil-types",
 ]
 
 [[package]]
@@ -3594,16 +3559,13 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",
- "serde",
  "thiserror 2.0.17",
- "x25519-dalek",
 ]
 
 [[package]]
 name = "yggdrasil-wire"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "tokio",
  "yggdrasil-types",
 ]
