@@ -51,8 +51,16 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   advances keys. Explicit wrapping preserves release nonce rollover in debug.
 - [x] Trim unused dependency declarations and scope Tokio features. Recheck
   crate isolation independently of workspace feature unification.
-- [ ] Consolidate pending remote replies and cancellation.
-- [ ] Separate admin transport, dispatch and response contracts.
+- [x] Make pending remote replies cancellable. A single waiter per peer and
+  query kind reflects the protocol's lack of request IDs. A late reply to a
+  replaced request remains indistinguishable from a reply to the new one.
+- [x] Separate admin transport, dispatch and response contracts. Preserve
+  pre-registration reserved commands, handler overrides, Go field names,
+  client defaults and peer error field omission. Cap input during reads.
+- [x] Share filesystem socket binding. Reject a regular file or symlink at
+  an endpoint that was previously unlinked. Still use a trusted parent
+  directory. The metadata check and unlink are separate operations.
+- [ ] Isolate admin CLI changes and compare help, requests and output.
 - [ ] Isolate link, routing, discovery and TUN changes from daemon orchestration.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
 
