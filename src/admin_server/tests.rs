@@ -169,7 +169,6 @@ async fn get_tree_and_paths_come_from_router_state() {
 
 #[tokio::test]
 async fn get_peers_includes_down_persistent_and_rates() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (server, _core) = server_with_core();
     let (links, mut incoming) = Links::new(PrivateKey::generate());
     let links = Arc::new(links);

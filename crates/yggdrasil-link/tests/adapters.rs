@@ -73,7 +73,6 @@ async fn tcp_length_prefix_and_read_limit() {
 
 #[tokio::test]
 async fn tls_adapters_exchange_in_both_directions() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
     let acceptor =

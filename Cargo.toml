@@ -40,7 +40,6 @@ serde_json.workspace = true
 hex.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
-rustls.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
@@ -107,7 +106,9 @@ rustls = { version = "0.23", default-features = false, features = [
     "tls12",
     "ring",
 ] }
-tokio-rustls = "0.26"
+# Select TLS versions and the provider on rustls above. The wrapper's
+# defaults would also enable AWS-LC and make standalone builders ambiguous.
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
 rcgen = "0.14"
 net-route = "0.4"
 

@@ -4,9 +4,6 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[tokio::test]
 async fn test_links_creation() {
-    // Install the ring crypto provider for rustls (required for tests)
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
     let private_key = PrivateKey::generate();
     let (links, _rx) = Links::new(private_key);
 
@@ -21,7 +18,6 @@ async fn test_links_creation() {
 
 #[tokio::test]
 async fn test_empty_uri_is_rejected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let private_key = PrivateKey::generate();
     let (links, _rx) = Links::new(private_key);
     let links = Arc::new(links);
@@ -42,7 +38,6 @@ async fn started_pair() -> (
     mpsc::UnboundedReceiver<PeerConnectedEvent>,
     mpsc::UnboundedReceiver<PeerConnectedEvent>,
 ) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let (a, rx_a) = Links::new(PrivateKey::generate());
     let (b, rx_b) = Links::new(PrivateKey::generate());
     let a = Arc::new(a);

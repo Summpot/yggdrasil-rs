@@ -29,12 +29,6 @@ fn main() -> ExitCode {
         return compat::run(args);
     }
 
-    // Install the ring crypto provider for rustls
-    // This is required because rustls doesn't auto-detect the provider
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .expect("Failed to install rustls crypto provider");
-
     // Initialize tracing
     // Build filter for console that respects RUST_LOG env var, with CLI flag as fallback
     // Always reduce multicast module logs to trace level
