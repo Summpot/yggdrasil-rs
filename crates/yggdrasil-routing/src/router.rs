@@ -111,8 +111,10 @@ impl Router {
 
     /// Add a peer to the router with an explicit port assignment.
     pub fn add_peer_with_port(&mut self, key: PublicKey, port: PeerPort, priority: u8) -> PeerInfo {
-        // Add to peer manager
-        let info = self.peers.add_peer_with_port(key, port, priority);
+        let (info, displaced) = self.peers.insert_connection(key, port, priority);
+        if let Some(old) = displaced {
+            self.retire_if_disconnected(&old);
+        }
 
         // Initialize tracking structures
         if !self.sent.contains_key(&key) {
@@ -195,17 +197,22 @@ impl Router {
     /// Remove a peer from the router.
     pub fn remove_peer(&mut self, key: &PublicKey, port: PeerPort) {
         if self.peers.remove_peer(key, port) {
-            // If no more connections to this key, clean up
-            if !self.peers.is_connected(key) {
-                self.sent.remove(key);
-                self.requests.remove(key);
-                self.responses.remove(key);
-                self.res_seqs.remove(key);
-                self.ancestries.remove(key);
-                self.path_cache.remove(key);
-                self.blooms.remove_peer(key);
-            }
+            self.retire_if_disconnected(key);
         }
+    }
+
+    fn retire_if_disconnected(&mut self, key: &PublicKey) {
+        if self.peers.is_connected(key) {
+            return;
+        }
+        self.sent.remove(key);
+        self.requests.remove(key);
+        self.responses.remove(key);
+        self.res_seqs.remove(key);
+        self.ancestries.remove(key);
+        self.path_cache.remove(key);
+        self.blooms.remove_peer(key);
+        self.pending_blooms.retain(|(peer, _)| peer != key);
     }
 
     /// Create a new signature request.
