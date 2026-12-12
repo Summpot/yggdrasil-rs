@@ -97,10 +97,13 @@ class Node:
         if key not in self.admin("get-node-info", key):
             raise AssertionError("Unexpected nodeinfo response")
 
-    def stop(self):
+    def terminate(self):
         self.daemon.terminate()
         if self.daemon.wait(timeout=10) != 0:
             raise RuntimeError("Daemon exited with an error")
+
+    def stop(self):
+        self.terminate()
         if "200::/7" in self.routes() or "ygg0" in output(*self.ns, "ip", "-brief", "address"):
             raise AssertionError("TUN resources survived shutdown")
 
@@ -200,6 +203,17 @@ def test_mesh(options):
     print(f"{options.transport}{mode} peering, IPv6, nodeinfo and route cleanup passed")
 
 
+def isolate():
+    """Run this script inside a private Linux network and PID namespace."""
+    if os.geteuid() != 0:
+        os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--mount",
+                             "--pid", "--fork", "--mount-proc", "--kill-child",
+                             sys.executable, *sys.argv])
+    mapping = Path("/proc/self/uid_map").read_text().split()
+    if len(mapping) != 3 or mapping[1] == "0" or mapping[2] != "1":
+        sys.exit("Run as an unprivileged user")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", default="target/debug/yggdrasil", nargs="?")
@@ -214,11 +228,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.interface_peer and args.transport in ("multicast", "unix"):
         parser.error("--interface-peer requires an outbound network transport")
-    if os.geteuid() != 0:
-        os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--mount",
-                             "--pid", "--fork", "--mount-proc", "--kill-child",
-                             sys.executable, *sys.argv])
-    mapping = Path("/proc/self/uid_map").read_text().split()
-    if len(mapping) != 3 or mapping[1] == "0" or mapping[2] != "1":
-        sys.exit("Run as an unprivileged user")
+    isolate()
     test_mesh(args)
