@@ -4,6 +4,7 @@
 
 mod config;
 mod defaults;
+mod key_file;
 
 pub use config::{MulticastInterfaceConfig, NodeConfig};
 pub use defaults::{Defaults, get_defaults};

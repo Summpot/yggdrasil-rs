@@ -990,47 +990,11 @@ fn cmd_normalize_config(config_path: Option<PathBuf>, json_output: bool) -> Resu
 }
 
 fn cmd_export_key(config_path: Option<PathBuf>) -> Result<()> {
-    let config = utils::load_config(config_path)?;
-    let private_key = config.get_private_key()?;
+    cmd_export_key_from_config(&utils::load_config(config_path)?)
+}
 
-    // Export as PEM format
-    let key_bytes = private_key.as_bytes();
-
-    // PKCS#8 wrapping for Ed25519
-    let mut pkcs8 = Vec::new();
-    // ASN.1 SEQUENCE
-    pkcs8.push(0x30);
-    // Length will be filled later
-    let len_pos = pkcs8.len();
-    pkcs8.push(0);
-
-    // Version (0)
-    pkcs8.extend_from_slice(&[0x02, 0x01, 0x00]);
-
-    // AlgorithmIdentifier for Ed25519
-    pkcs8.extend_from_slice(&[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]);
-
-    // PrivateKey OCTET STRING containing the seed (first 32 bytes)
-    pkcs8.push(0x04);
-    pkcs8.push(34);
-    pkcs8.push(0x04);
-    pkcs8.push(32);
-    pkcs8.extend_from_slice(&key_bytes[..32]);
-
-    // Fix length
-    let total_len = pkcs8.len() - 2;
-    pkcs8[len_pos] = total_len as u8;
-
-    let mut pem = String::new();
-    pem.push_str("-----BEGIN PRIVATE KEY-----\n");
-    let b64 = utils::base64_encode(&pkcs8);
-    for chunk in b64.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END PRIVATE KEY-----\n");
-
-    print!("{}", pem);
+fn cmd_export_key_from_config(config: &NodeConfig) -> Result<()> {
+    print!("{}", config.private_key_pem()?);
     Ok(())
 }
 
@@ -1224,35 +1188,4 @@ fn run_compat_mode(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn cmd_export_key_from_config(config: &NodeConfig) -> Result<()> {
-    let private_key = config.get_private_key()?;
-    let key_bytes = private_key.as_bytes();
-
-    let mut pkcs8 = Vec::new();
-    pkcs8.push(0x30);
-    let len_pos = pkcs8.len();
-    pkcs8.push(0);
-    pkcs8.extend_from_slice(&[0x02, 0x01, 0x00]);
-    pkcs8.extend_from_slice(&[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]);
-    pkcs8.push(0x04);
-    pkcs8.push(34);
-    pkcs8.push(0x04);
-    pkcs8.push(32);
-    pkcs8.extend_from_slice(&key_bytes[..32]);
-    let total_len = pkcs8.len() - 2;
-    pkcs8[len_pos] = total_len as u8;
-
-    let mut pem = String::new();
-    pem.push_str("-----BEGIN PRIVATE KEY-----\n");
-    let b64 = utils::base64_encode(&pkcs8);
-    for chunk in b64.as_bytes().chunks(64) {
-        pem.push_str(std::str::from_utf8(chunk).unwrap());
-        pem.push('\n');
-    }
-    pem.push_str("-----END PRIVATE KEY-----\n");
-
-    print!("{}", pem);
-    Ok(())
 }

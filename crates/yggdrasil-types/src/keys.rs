@@ -141,6 +141,16 @@ impl PrivateKey {
         Self(signing_key.to_keypair_bytes())
     }
 
+    /// Derive both halves of a keypair from the Ed25519 seed.
+    pub fn from_seed(seed: &[u8; PRIVATE_SEED_SIZE]) -> Self {
+        Self(SigningKey::from_bytes(seed).to_keypair_bytes())
+    }
+
+    /// Borrow the secret seed without copying the full keypair.
+    pub fn seed(&self) -> &[u8; PRIVATE_SEED_SIZE] {
+        self.0.first_chunk().expect("fixed keypair length")
+    }
+
     /// Create a private key from raw bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() != PRIVATE_KEY_SIZE {
@@ -163,15 +173,13 @@ impl PrivateKey {
     /// Get the public key corresponding to this private key.
     pub fn public_key(&self) -> PublicKey {
         let mut pub_bytes = [0u8; PUBLIC_KEY_SIZE];
-        pub_bytes.copy_from_slice(&self.0[32..]);
+        pub_bytes.copy_from_slice(&self.0[PRIVATE_SEED_SIZE..]);
         PublicKey(pub_bytes)
     }
 
     /// Convert to a SigningKey for signing operations.
     pub fn to_signing_key(&self) -> Result<SigningKey, CryptoError> {
-        // The first 32 bytes are the seed, the last 32 bytes are the public key
-        let seed: [u8; 32] = self.0[..32].try_into().unwrap();
-        Ok(SigningKey::from_bytes(&seed))
+        Ok(SigningKey::from_bytes(self.seed()))
     }
 
     /// Sign a message with this private key.

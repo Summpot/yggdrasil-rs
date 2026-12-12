@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use yggdrasil_types::PrivateKey;
+use yggdrasil_types::{PrivateKey, sizes::PRIVATE_KEY_SIZE};
 
 /// Multicast interface configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -446,80 +446,18 @@ impl NodeConfig {
 
     /// Post-process the configuration after parsing.
     fn postprocess(&mut self) -> Result<(), ConfigError> {
-        // If private_key_path is set, load the key from that file
-        if let Some(ref path) = self.private_key_path {
-            let pem_data = std::fs::read(path).map_err(|e| ConfigError::KeyFile(e.to_string()))?;
-            let key_hex = Self::parse_pem_private_key(&pem_data)?;
-            self.private_key = Some(key_hex);
-        }
-
-        // Ensure we have a private key, and reject malformed keys at parse time.
-        match &self.private_key {
-            Some(hex_str) => {
-                let bytes = hex::decode(hex_str)
-                    .map_err(|e| ConfigError::InvalidKey(e.to_string()))?;
-                if !bytes.is_empty() && bytes.len() != 64 {
-                    return Err(ConfigError::InvalidKey(
-                        "invalid private key length".to_string(),
-                    ));
-                }
-                if bytes.is_empty() {
-                    let key = PrivateKey::generate();
-                    self.private_key = Some(hex::encode(key.as_bytes()));
-                }
+        if let Some(path) = &self.private_key_path {
+            let key = crate::key_file::load(path)?;
+            self.private_key = Some(hex::encode(key.as_bytes()));
+        } else if let Some(value) = self.private_key.as_deref().filter(|s| !s.is_empty()) {
+            let bytes = hex::decode(value).map_err(|e| ConfigError::InvalidKey(e.to_string()))?;
+            if bytes.len() != PRIVATE_KEY_SIZE {
+                return Err(ConfigError::InvalidKey("invalid private key length".into()));
             }
-            None => {
-                let key = PrivateKey::generate();
-                self.private_key = Some(hex::encode(key.as_bytes()));
-            }
+        } else {
+            self.private_key = Some(hex::encode(PrivateKey::generate().as_bytes()));
         }
-
         Ok(())
-    }
-
-    /// Parse a PEM-encoded private key.
-    fn parse_pem_private_key(pem_data: &[u8]) -> Result<String, ConfigError> {
-        let pem_str = std::str::from_utf8(pem_data)
-            .map_err(|_| ConfigError::KeyFile("Invalid UTF-8 in PEM file".to_string()))?;
-
-        // Simple PEM parsing
-        let start = pem_str
-            .find("-----BEGIN PRIVATE KEY-----")
-            .ok_or_else(|| ConfigError::KeyFile("No PRIVATE KEY header found".to_string()))?;
-        let end = pem_str
-            .find("-----END PRIVATE KEY-----")
-            .ok_or_else(|| ConfigError::KeyFile("No PRIVATE KEY footer found".to_string()))?;
-
-        let base64_data: String = pem_str[start + 27..end]
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-
-        // Decode base64
-        let der = base64::decode(&base64_data)
-            .map_err(|e| ConfigError::KeyFile(format!("Invalid base64: {}", e)))?;
-
-        // For Ed25519 PKCS8, the key is at a specific offset
-        // PKCS8 structure: SEQUENCE { version, algorithm, key }
-        // The actual Ed25519 key is 32 bytes near the end
-        if der.len() < 48 {
-            return Err(ConfigError::KeyFile("PKCS8 data too short".to_string()));
-        }
-
-        // The private key seed is typically at offset 16 in the PKCS8 structure
-        // and is 32 bytes
-        // Full Ed25519 private key is 64 bytes (seed + public)
-        let seed = &der[der.len() - 32..];
-
-        // Generate the full private key from the seed
-        use ed25519_dalek::SigningKey;
-        let signing_key = SigningKey::from_bytes(
-            seed.try_into()
-                .map_err(|_| ConfigError::KeyFile("Invalid key length".to_string()))?,
-        );
-        let full_key = signing_key.to_keypair_bytes();
-
-        Ok(hex::encode(full_key))
     }
 
     /// Get the private key.
@@ -529,39 +467,6 @@ impl NodeConfig {
         let bytes = hex::decode(hex_str).map_err(|e| ConfigError::InvalidKey(e.to_string()))?;
 
         PrivateKey::from_bytes(&bytes).map_err(|e| ConfigError::InvalidKey(format!("{:?}", e)))
-    }
-}
-
-/// Base64 decoding helper.
-mod base64 {
-    pub fn decode(input: &str) -> Result<Vec<u8>, String> {
-        let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-        let mut output = Vec::with_capacity(input.len() * 3 / 4);
-        let mut buffer: u32 = 0;
-        let mut bits_collected = 0;
-
-        for c in input.bytes() {
-            if c == b'=' {
-                break;
-            }
-
-            let value = table
-                .iter()
-                .position(|&x| x == c)
-                .ok_or_else(|| format!("Invalid base64 character: {}", c as char))?;
-
-            buffer = (buffer << 6) | (value as u32);
-            bits_collected += 6;
-
-            if bits_collected >= 8 {
-                bits_collected -= 8;
-                output.push((buffer >> bits_collected) as u8);
-                buffer &= (1 << bits_collected) - 1;
-            }
-        }
-
-        Ok(output)
     }
 }
 
