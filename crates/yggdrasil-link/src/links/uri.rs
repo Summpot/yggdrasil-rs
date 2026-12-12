@@ -44,6 +44,25 @@ fn parse_url(uri: &str) -> Result<Url, LinkError> {
     Url::parse(uri).map_err(|e| LinkError::Protocol(e.to_string()))
 }
 
+const PIN: &str = "key";
+
+fn parse_pin(value: &str) -> Result<PublicKey, LinkError> {
+    let bytes = hex::decode(value.trim()).map_err(|_| LinkError::PinnedKeyInvalid)?;
+    PublicKey::from_bytes(&bytes).map_err(|_| LinkError::PinnedKeyInvalid)
+}
+
+/// External streams supply their own priority, password and transport.
+/// For a URL label, validate pins independently of those unused options.
+pub(super) fn stream_pins(label: &str) -> Result<Vec<PublicKey>, LinkError> {
+    let Ok(url) = Url::parse(label) else {
+        return Ok(Vec::new()); // Legacy opaque stream label.
+    };
+    url.query_pairs()
+        .filter(|(name, _)| name == PIN)
+        .map(|(_, value)| parse_pin(&value))
+        .collect()
+}
+
 fn options_from_url(parsed: &Url) -> Result<LinkUriOptions, LinkError> {
     let mut options = LinkUriOptions::default();
 
@@ -75,11 +94,7 @@ fn options_from_url(parsed: &Url) -> Result<LinkUriOptions, LinkError> {
             "origin" => {
                 options.origin = Some(value.into_owned());
             }
-            "key" => {
-                let raw = hex::decode(value.trim()).map_err(|_| LinkError::PinnedKeyInvalid)?;
-                let pk = PublicKey::from_bytes(&raw).map_err(|_| LinkError::PinnedKeyInvalid)?;
-                options.pinned_keys.push(pk);
-            }
+            PIN => options.pinned_keys.push(parse_pin(&value)?),
             _ => {}
         }
     }

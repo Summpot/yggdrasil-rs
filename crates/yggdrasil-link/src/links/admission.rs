@@ -9,9 +9,9 @@ use tracing::{debug, info};
 use yggdrasil_types::{PrivateKey, PublicKey};
 
 use super::server::TlsIdentity;
+use super::uri::stream_pins;
 use super::{
     LinkConnection, LinkInfo, LinkMetrics, LinkState, LinkType, Links, PeerConnectedEvent,
-    parse_link_uri_options,
 };
 use crate::LinkError;
 use crate::handshake::{VersionMetadata, perform_handshake};
@@ -71,7 +71,7 @@ impl Links {
     {
         // External streams may use an opaque label. Source binding happens before adoption.
         let _ = sintf;
-        let options = parse_link_uri_options(&uri).unwrap_or_default();
+        let pins = stream_pins(&uri)?;
         self.establish(
             stream,
             Peer {
@@ -83,7 +83,7 @@ impl Links {
                 priority,
                 password,
                 outbound,
-                pins: &options.pinned_keys,
+                pins: &pins,
             },
         )
         .await

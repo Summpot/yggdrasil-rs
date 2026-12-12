@@ -118,3 +118,29 @@ async fn old_ports_cannot_retire_a_replacement_connection() {
     assert!(links.has_active_connection(&second.public_key));
     assert!(links.get_links()[0].info.last_error.is_none());
 }
+
+#[tokio::test]
+async fn an_unrelated_option_cannot_disable_stream_pins() {
+    let pinned = PrivateKey::generate().public_key();
+    let uri = format!(
+        "tcp://127.0.0.1:1?priority=999&key={}",
+        hex::encode(pinned.as_bytes())
+    );
+    for (uri, malformed) in [(uri.as_str(), false), ("tcp://127.0.0.1:1?key=xyz", true)] {
+        let (links, mut events) = Links::new(PrivateKey::generate());
+        links.start().await.unwrap();
+        let (stream, mut peer) = duplex(4096);
+        let key = PrivateKey::generate();
+        let (result, _) = tokio::join!(
+            connect(&links, stream, uri),
+            perform_handshake(&mut peer, &key, 5, b"secret")
+        );
+        if malformed {
+            assert!(matches!(result, Err(LinkError::PinnedKeyInvalid)));
+        } else {
+            assert!(matches!(result, Err(LinkError::PinnedKey)));
+        }
+        assert!(events.try_recv().is_err());
+        assert_eq!(links.connection_count(), 0);
+    }
+}
