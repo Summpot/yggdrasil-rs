@@ -13,16 +13,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
 mod admission;
+mod dial;
 mod incoming;
 mod interface;
-use interface::dial_tcp_on;
 pub use interface::{apply_source_interface, source_interface_bind_needed};
 mod server;
 mod uri;
@@ -33,11 +32,6 @@ pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
 use crate::LinkError;
 use crate::link::endpoint_for_log;
 use crate::peer_handler::{OutgoingPacket, PeerEvent};
-use crate::quic::create_client_endpoint;
-use crate::socks::{parse_socks_url, socks5_dial};
-use crate::stream::QuicBiStream;
-use crate::tls::create_insecure_client_config;
-use crate::websocket::connect_ygg_websocket;
 
 /// Link connection type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -356,358 +350,6 @@ impl Links {
         });
     }
 
-    /// Connect to a peer at the given address.
-    pub async fn connect(
-        &self,
-        addr: SocketAddr,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-    ) -> Result<PublicKey, LinkError> {
-        self.connect_with_uri(
-            &format!("tls://{}", addr),
-            addr,
-            sintf,
-            link_type,
-            priority,
-            password,
-            None,
-        )
-        .await
-    }
-
-    async fn connect_with_uri(
-        &self,
-        uri: &str,
-        addr: SocketAddr,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-        sni: Option<&str>,
-    ) -> Result<PublicKey, LinkError> {
-        let (tls_stream, remote_addr, local_addr) = dial_tls(addr, sni, sintf).await?;
-        self.adopt_stream(
-            tls_stream,
-            uri.to_string(),
-            "tls",
-            remote_addr,
-            local_addr,
-            sintf,
-            link_type,
-            priority,
-            password,
-            true,
-        )
-        .await
-    }
-
-    /// Connect to a peer using a URI (e.g. tls://host:port, tcp://host:port).
-    pub async fn connect_uri(
-        &self,
-        uri: &str,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-    ) -> Result<PublicKey, LinkError> {
-        let mut endpoint = PeerUri::parse(uri)?;
-        endpoint.apply_defaults(priority, password);
-        self.dial(&endpoint, sintf, link_type).await
-    }
-
-    async fn dial(
-        &self,
-        endpoint: &PeerUri,
-        sintf: &str,
-        link_type: LinkType,
-    ) -> Result<PublicKey, LinkError> {
-        let uri = &endpoint.raw;
-        let options = &endpoint.options;
-        let priority = options.priority;
-        let password = &options.password;
-        let protocol = endpoint.scheme()?;
-        match protocol {
-            "tls" => {
-                let socket = endpoint.resolve()?;
-                self.connect_with_uri(
-                    uri,
-                    socket,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    options.tls_sni.as_deref(),
-                )
-                .await
-            }
-            "tcp" => {
-                let socket = endpoint.resolve()?;
-                let (stream, remote_addr, local_addr) = dial_tcp_on(socket, sintf).await?;
-                self.adopt_stream(
-                    stream,
-                    uri.to_string(),
-                    "tcp",
-                    remote_addr,
-                    local_addr,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    true,
-                )
-                .await
-            }
-            "quic" => {
-                self.connect_quic(
-                    uri,
-                    endpoint.resolve()?,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    options.tls_sni.as_deref(),
-                )
-                .await
-            }
-            "ws" => {
-                self.connect_ws(
-                    endpoint,
-                    false,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    options.origin.as_deref(),
-                )
-                .await
-            }
-            "wss" => {
-                self.connect_ws(
-                    endpoint,
-                    true,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    options.origin.as_deref(),
-                )
-                .await
-            }
-            #[cfg(unix)]
-            "unix" => {
-                self.connect_unix(endpoint, sintf, link_type, priority, password)
-                    .await
-            }
-            "socks" => {
-                self.connect_socks(
-                    endpoint,
-                    false,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    options.tls_sni.as_deref(),
-                )
-                .await
-            }
-            "sockstls" => {
-                self.connect_socks(
-                    endpoint,
-                    true,
-                    sintf,
-                    link_type,
-                    priority,
-                    password,
-                    options.tls_sni.as_deref(),
-                )
-                .await
-            }
-            _ => Err(LinkError::Protocol(format!(
-                "unsupported protocol: {}",
-                protocol
-            ))),
-        }
-    }
-
-    async fn connect_quic(
-        &self,
-        uri: &str,
-        addr: SocketAddr,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-        sni: Option<&str>,
-    ) -> Result<PublicKey, LinkError> {
-        let bind = if addr.is_ipv6() {
-            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 0))
-        } else {
-            SocketAddr::from(([0, 0, 0, 0], 0))
-        };
-        let endpoint = create_client_endpoint(bind)?;
-        let server_name = sni.unwrap_or("yggdrasil");
-        let conn = endpoint
-            .connect(addr, server_name)
-            .map_err(|e| LinkError::Protocol(format!("QUIC connect: {e}")))?
-            .await
-            .map_err(|e| LinkError::Protocol(format!("QUIC handshake: {e}")))?;
-        let remote_addr = conn.remote_address();
-        let local_addr = endpoint.local_addr().unwrap_or(bind);
-        let (send, recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| LinkError::Protocol(format!("failed to open QUIC stream: {e}")))?;
-        let stream = QuicBiStream::new(send, recv, conn, Some(endpoint));
-        self.adopt_stream(
-            stream,
-            uri.to_string(),
-            "quic",
-            remote_addr,
-            local_addr,
-            sintf,
-            link_type,
-            priority,
-            password,
-            true,
-        )
-        .await
-    }
-
-    async fn connect_ws(
-        &self,
-        endpoint: &PeerUri,
-        secure: bool,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-        origin: Option<&str>,
-    ) -> Result<PublicKey, LinkError> {
-        let uri = &endpoint.raw;
-        let target = endpoint.websocket_uri();
-        let addr = endpoint.resolve()?;
-        let (tcp, remote_addr, local_addr) = dial_tcp_on(addr, sintf).await?;
-        let protocol = if secure { "wss" } else { "ws" };
-        if secure {
-            let tls = wrap_client_tls(tcp, None).await?;
-            let ws = connect_ygg_websocket(tls, &target, origin).await?;
-            self.adopt_stream(
-                ws,
-                uri.to_string(),
-                protocol,
-                remote_addr,
-                local_addr,
-                sintf,
-                link_type,
-                priority,
-                password,
-                true,
-            )
-            .await
-        } else {
-            let ws = connect_ygg_websocket(tcp, &target, origin).await?;
-            self.adopt_stream(
-                ws,
-                uri.to_string(),
-                protocol,
-                remote_addr,
-                local_addr,
-                sintf,
-                link_type,
-                priority,
-                password,
-                true,
-            )
-            .await
-        }
-    }
-
-    async fn connect_socks(
-        &self,
-        endpoint: &PeerUri,
-        wrap_tls: bool,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-        sni: Option<&str>,
-    ) -> Result<PublicKey, LinkError> {
-        let uri = &endpoint.raw;
-        let target = parse_socks_url(&endpoint.url)?;
-        let stream = socks5_dial(&target).await?;
-        let remote_addr = stream.peer_addr().unwrap_or(target.proxy);
-        let local_addr = stream
-            .local_addr()
-            .unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
-        let protocol = if wrap_tls { "sockstls" } else { "socks" };
-        if wrap_tls {
-            let tls = wrap_client_tls(stream, sni).await?;
-            self.adopt_stream(
-                tls,
-                uri.to_string(),
-                protocol,
-                remote_addr,
-                local_addr,
-                sintf,
-                link_type,
-                priority,
-                password,
-                true,
-            )
-            .await
-        } else {
-            self.adopt_stream(
-                stream,
-                uri.to_string(),
-                protocol,
-                remote_addr,
-                local_addr,
-                sintf,
-                link_type,
-                priority,
-                password,
-                true,
-            )
-            .await
-        }
-    }
-
-    #[cfg(unix)]
-    async fn connect_unix(
-        &self,
-        endpoint: &PeerUri,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-    ) -> Result<PublicKey, LinkError> {
-        let uri = &endpoint.raw;
-        let path = endpoint.unix_path()?;
-        let stream = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::UnixStream::connect(path),
-        )
-        .await
-        .map_err(|_| LinkError::Timeout)?
-        .map_err(LinkError::Io)?;
-        let placeholder = unix_placeholder_addr();
-        self.adopt_stream(
-            stream,
-            uri.to_string(),
-            "unix",
-            placeholder,
-            placeholder,
-            sintf,
-            link_type,
-            priority,
-            password,
-            true,
-        )
-        .await
-    }
-
     /// Disconnect from a peer by URI. Returns true if a connection was found and aborted.
     pub fn disconnect(&self, uri: &str) -> Result<bool, LinkError> {
         let mut links = self.links.write();
@@ -843,38 +485,6 @@ fn down_persistent_summary(state: &LinkState) -> LinkSummary {
     }
 }
 
-async fn wrap_client_tls(
-    stream: TcpStream,
-    sni: Option<&str>,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, LinkError> {
-    let tls_config = create_insecure_client_config();
-    let connector = tokio_rustls::TlsConnector::from(tls_config);
-    let name = sni.unwrap_or("yggdrasil");
-    let server_name = rustls::pki_types::ServerName::try_from(name.to_string())
-        .map_err(|e| LinkError::Tls(e.to_string()))?;
-    connector
-        .connect(server_name, stream)
-        .await
-        .map_err(|e| LinkError::Tls(format!("tls handshake {e}")))
-}
-
-async fn dial_tls(
-    addr: SocketAddr,
-    sni: Option<&str>,
-    sintf: &str,
-) -> Result<
-    (
-        tokio_rustls::client::TlsStream<TcpStream>,
-        SocketAddr,
-        SocketAddr,
-    ),
-    LinkError,
-> {
-    let (stream, remote_addr, local_addr) = dial_tcp_on(addr, sintf).await?;
-    let tls = wrap_client_tls(stream, sni).await?;
-    Ok((tls, remote_addr, local_addr))
-}
-
 #[cfg(unix)]
 fn unix_placeholder_addr() -> SocketAddr {
     SocketAddr::from(([0, 0, 0, 0], 0))
@@ -883,7 +493,7 @@ fn unix_placeholder_addr() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     #[tokio::test]
     async fn test_links_creation() {

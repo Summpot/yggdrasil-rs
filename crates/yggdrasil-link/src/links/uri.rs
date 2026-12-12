@@ -1,6 +1,6 @@
 //! The original string identifies a peer. URL parsing is only for interpreting
 //! options and resolving transport addresses.
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::time::Duration;
 use url::Url;
 use yggdrasil_types::PublicKey;
@@ -183,9 +183,9 @@ impl PeerUri {
     }
 
     // Resolve afresh on each attempt, including reconnects after a DNS change.
-    pub(super) fn resolve(&self) -> Result<SocketAddr, LinkError> {
-        self.host_port()?
-            .to_socket_addrs()
+    pub(super) async fn resolve(&self) -> Result<SocketAddr, LinkError> {
+        tokio::net::lookup_host(self.host_port()?)
+            .await
             .map_err(|e| LinkError::Io(std::io::Error::other(e)))?
             .next()
             .ok_or_else(|| LinkError::Protocol("URI did not resolve to an address".into()))

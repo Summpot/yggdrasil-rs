@@ -44,7 +44,7 @@ impl Links {
         let protocol = endpoint.scheme()?.to_ascii_lowercase();
         match protocol.as_str() {
             "tcp" | "tls" | "ws" | "wss" => {
-                let addr = endpoint.resolve()?;
+                let addr = endpoint.resolve().await?;
                 // TLS listeners have always advertised zero, including multicast.
                 let priority = if protocol == "tls" {
                     0
@@ -54,7 +54,7 @@ impl Links {
                 self.listen_tcp(addr, uri, protocol, priority, endpoint.options.password)
                     .await
             }
-            "quic" => self.listen_quic(endpoint),
+            "quic" => self.listen_quic(endpoint).await,
             #[cfg(unix)]
             "unix" => self.listen_unix(endpoint),
             "socks" | "sockstls" => Err(LinkError::Protocol("SOCKS listener not supported".into())),
@@ -111,8 +111,8 @@ impl Links {
         Ok(local.port())
     }
 
-    fn listen_quic(self: &Arc<Self>, uri: PeerUri) -> Result<u16, LinkError> {
-        let addr = uri.resolve()?;
+    async fn listen_quic(self: &Arc<Self>, uri: PeerUri) -> Result<u16, LinkError> {
+        let addr = uri.resolve().await?;
         let identity = self.identity()?;
         let endpoint =
             create_server_endpoint(addr, identity.cert.clone(), identity.key.clone_key())?;
