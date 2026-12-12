@@ -101,18 +101,12 @@ impl SessionManager {
         pub_key: &PublicKey,
         init: &SessionInit,
     ) -> (Session, Option<SessionBuffer>) {
-        let mut info = SessionInfo::new(*pub_key, init.current, init.next, init.seq);
         let buffer = match peers.remove(pub_key) {
-            Some(PeerSession::Pending(buf)) => {
-                info.send_pub = buf.init.current;
-                info.send_priv = buf.current_priv.clone();
-                info.next_pub = buf.init.next;
-                info.next_priv = buf.next_priv.clone();
-                info.fix_shared(0, 0);
-                Some(*buf)
-            }
+            Some(PeerSession::Pending(buf)) => Some(*buf),
             _ => None,
         };
+        let info =
+            SessionInfo::with_buffer(*pub_key, init.current, init.next, init.seq, buffer.as_ref());
         let session = Arc::new(RwLock::new(info));
         peers.insert(*pub_key, PeerSession::Active(Arc::clone(&session)));
         (session, buffer)

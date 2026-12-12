@@ -7,7 +7,8 @@ use yggdrasil_types::PublicKey;
 use yggdrasil_wire::{chop_varint, encode_varint};
 
 use crate::{
-    SESSION_TRAFFIC_OVERHEAD, SESSION_TRAFFIC_OVERHEAD_MIN, SessionAck, SessionInit, SessionType,
+    SESSION_TRAFFIC_OVERHEAD, SESSION_TRAFFIC_OVERHEAD_MIN, SessionAck, SessionBuffer, SessionInit,
+    SessionType,
 };
 
 /// Information about an active session.
@@ -68,9 +69,29 @@ pub struct SessionInfo {
 impl SessionInfo {
     /// Create a new session.
     pub fn new(ed: PublicKey, current: BoxPub, next: BoxPub, seq: u64) -> Self {
+        Self::with_buffer(ed, current, next, seq, None)
+    }
+
+    // A buffered Init has already published two local keys. Install their
+    // matching private keys before deriving any shared secrets.
+    pub(crate) fn with_buffer(
+        ed: PublicKey,
+        current: BoxPub,
+        next: BoxPub,
+        seq: u64,
+        buffer: Option<&SessionBuffer>,
+    ) -> Self {
         let (recv_pub, recv_priv) = box_crypto::generate_keypair();
-        let (send_pub, send_priv) = box_crypto::generate_keypair();
-        let (next_pub, next_priv) = box_crypto::generate_keypair();
+        let ((send_pub, send_priv), (next_pub, next_priv)) = match buffer {
+            Some(buf) => (
+                (buf.init.current, buf.current_priv.clone()),
+                (buf.init.next, buf.next_priv.clone()),
+            ),
+            None => (
+                box_crypto::generate_keypair(),
+                box_crypto::generate_keypair(),
+            ),
+        };
 
         let mut info = Self {
             ed,

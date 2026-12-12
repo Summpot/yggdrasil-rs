@@ -135,3 +135,37 @@ fn competing_acks_release_the_pending_message_exactly_once() {
         assert_eq!(first.join().unwrap() + second, 1);
     });
 }
+
+#[test]
+fn promotion_preserves_advertised_keys_and_derives_secrets_before_returning() {
+    use yggdrasil_crypto::box_crypto::precompute;
+    let a = PrivateKey::generate();
+    let b = PrivateKey::generate();
+    let (alice, bob) = (a.public_key(), b.public_key());
+    let sender = SessionManager::new(a);
+    let receiver = SessionManager::new(b);
+    let WriteResult::NeedInit { init: ours, .. } = sender.write_to(bob, vec![1]) else {
+        panic!()
+    };
+    let WriteResult::NeedInit { init: theirs, .. } = receiver.write_to(alice, vec![2]) else {
+        panic!()
+    };
+    let (session, buffer) = sender.session_for_init(&bob, &theirs);
+    assert_eq!(buffer.unwrap().data, Some(vec![1]));
+    let info = session.read();
+    assert_eq!(info.send_pub, ours.current);
+    assert_eq!(info.send_priv.public_key(), ours.current);
+    assert_eq!(info.next_pub, ours.next);
+    assert_eq!(info.next_priv.public_key(), ours.next);
+    for (actual, remote, local) in [
+        (&info.send_shared, &theirs.current, &info.send_priv),
+        (&info.recv_shared, &theirs.current, &info.recv_priv),
+        (&info.next_send_shared, &theirs.next, &info.send_priv),
+        (&info.next_recv_shared, &theirs.next, &info.recv_priv),
+    ] {
+        assert!(actual.as_bytes() == precompute(remote, local).as_bytes());
+    }
+    let (again, buffer) = sender.session_for_init(&bob, &theirs);
+    assert!(std::sync::Arc::ptr_eq(&again, &session));
+    assert!(buffer.is_none());
+}
