@@ -5,10 +5,10 @@
 
 mod admin_commands;
 mod cli;
-mod routing;
-mod service;
 mod compat;
 mod config_commands;
+mod routing;
+mod service;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -401,9 +401,11 @@ async fn start_links(
 
     let routing_for_nodeinfo = Arc::clone(&routing);
     let registry_for_nodeinfo = Arc::clone(&peer_registry);
-    routing.core().set_session_send(Arc::new(move |key, payload| {
-        routing_for_nodeinfo.send_session_payload(key, payload, &registry_for_nodeinfo);
-    }));
+    routing
+        .core()
+        .set_session_send(Arc::new(move |key, payload| {
+            routing_for_nodeinfo.send_session_payload(key, payload, &registry_for_nodeinfo);
+        }));
 
     // Periodic routing maintenance
     let routing_for_tick = Arc::clone(&routing);
@@ -412,7 +414,7 @@ async fn start_links(
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
-            routing_for_tick.maintenance_tick(&registry_for_tick);
+            routing_for_tick.maintenance_tick(&registry_for_tick).await;
         }
     });
 
@@ -444,12 +446,14 @@ async fn start_links(
             peer_registry_clone.insert(event.public_key, event.outgoing_tx);
 
             // Inform routing about the new peer so announcements and requests can be sent
-            routing_for_peers.register_peer(
-                event.public_key,
-                event.peer_port,
-                event.priority,
-                &peer_registry_clone,
-            );
+            routing_for_peers
+                .register_peer(
+                    event.public_key,
+                    event.peer_port,
+                    event.priority,
+                    &peer_registry_clone,
+                )
+                .await;
 
             // Spawn a task to handle events from this peer
             let _peer_key = event.public_key;
@@ -477,12 +481,9 @@ async fn start_links(
                                 rtt_ms = rtt.as_millis(),
                                 "Received signature response"
                             );
-                            routing_for_peer.handle_sig_response(
-                                from,
-                                res,
-                                rtt,
-                                &peer_registry_inner,
-                            );
+                            routing_for_peer
+                                .handle_sig_response(from, res, rtt, &peer_registry_inner)
+                                .await;
                         }
                         yggdrasil_link::PeerEvent::Announce { from, announce } => {
                             tracing::debug!(
@@ -492,7 +493,9 @@ async fn start_links(
                                 port = announce.sig_res.port,
                                 "Received router announcement"
                             );
-                            routing_for_peer.handle_announce(from, announce, &peer_registry_inner);
+                            routing_for_peer
+                                .handle_announce(from, announce, &peer_registry_inner)
+                                .await;
                         }
                         yggdrasil_link::PeerEvent::Traffic { from, traffic } => {
                             tracing::trace!(
@@ -515,11 +518,9 @@ async fn start_links(
                                 data_len = data.len(),
                                 "Received bloom filter update"
                             );
-                            routing_for_peer.handle_inbound_bloom(
-                                from,
-                                data,
-                                &peer_registry_inner,
-                            );
+                            routing_for_peer
+                                .handle_inbound_bloom(from, data, &peer_registry_inner)
+                                .await;
                         }
                         yggdrasil_link::PeerEvent::PathLookup { from, lookup } => {
                             tracing::trace!(
@@ -548,7 +549,11 @@ async fn start_links(
                             );
                             routing_for_peer.forward_path_broken(broken, &peer_registry_inner);
                         }
-                        yggdrasil_link::PeerEvent::Disconnected { key, peer_port, error } => {
+                        yggdrasil_link::PeerEvent::Disconnected {
+                            key,
+                            peer_port,
+                            error,
+                        } => {
                             tracing::info!(
                                 peer = %hex::encode(&key.as_bytes()[..8]),
                                 error = ?error,
@@ -556,7 +561,9 @@ async fn start_links(
                             );
                             // Remove peer from registry
                             peer_registry_inner.remove(&key);
-                            routing_for_peer.peer_disconnected(&key, &peer_registry_inner);
+                            routing_for_peer
+                                .peer_disconnected(&key, &peer_registry_inner)
+                                .await;
                             links_for_peer.cleanup_connection(&key, peer_port, error.clone());
                             break;
                         }

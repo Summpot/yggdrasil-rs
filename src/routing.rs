@@ -4,22 +4,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
-use hex;
 use parking_lot::RwLock;
-use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use yggdrasil_link::OutgoingPacket;
-use yggdrasil_routing::{Router, RouterCallbacks, RouterConfig, RoutingBloom, WireBloom};
+use yggdrasil_routing::{Router, RouterCallbacks, RouterConfig};
 use yggdrasil_session::{HandleResult, WriteResult};
-use yggdrasil_types::{PeerPort, PublicKey, WireError};
-use yggdrasil_wire::{
-    PathBroken, PathLookup, PathNotify, PathNotifyInfo, Traffic, WireDecode, WireEncode,
-    WirePacketType,
-};
+use yggdrasil_types::{PeerPort, PublicKey};
+use yggdrasil_wire::{PathBroken, PathLookup, PathNotify, PathNotifyInfo, Traffic, WirePacketType};
 
-use yggdrasil::icmpv6;
-use yggdrasil::proto::{classify_decrypted_payload, wrap_session_traffic, DecryptedPayload};
 use yggdrasil::Core;
+use yggdrasil::icmpv6;
+use yggdrasil::proto::{DecryptedPayload, classify_decrypted_payload, wrap_session_traffic};
+
+mod delivery;
 
 /// Registry for tracking peer outgoing channels.
 pub type PeerRegistry = Arc<DashMap<PublicKey, mpsc::Sender<OutgoingPacket>>>;
@@ -95,21 +93,19 @@ impl RoutingRuntime {
         let sessions = self.core.sessions();
         match sessions.write_to(dest, payload) {
             WriteResult::Send { data } => self.send_encrypted_payload(dest, data, registry),
-            WriteResult::NeedInit { dest: _, init } => {
-                match sessions.encrypt_init(&dest, &init) {
-                    Ok(init_data) => self.send_encrypted_payload(dest, init_data, registry),
-                    Err(e) => warn!(
-                        dest = %hex::encode(&dest.as_bytes()[..8]),
-                        error = %e,
-                        "Failed to encrypt session init"
-                    ),
-                }
-            }
+            WriteResult::NeedInit { dest: _, init } => match sessions.encrypt_init(&dest, &init) {
+                Ok(init_data) => self.send_encrypted_payload(dest, init_data, registry),
+                Err(e) => warn!(
+                    dest = %hex::encode(&dest.as_bytes()[..8]),
+                    error = %e,
+                    "Failed to encrypt session init"
+                ),
+            },
         }
     }
 
     /// Register a new peer with the routing subsystem and dispatch initial control traffic.
-    pub fn register_peer(
+    pub async fn register_peer(
         &self,
         key: PublicKey,
         port: PeerPort,
@@ -128,11 +124,11 @@ impl RoutingRuntime {
             self.collect_actions_locked(&mut router)
         };
 
-        self.dispatch(actions, registry);
+        self.dispatch(actions, registry).await;
     }
 
     /// Handle a peer disconnection.
-    pub fn peer_disconnected(&self, key: &PublicKey, registry: &PeerRegistry) {
+    pub async fn peer_disconnected(&self, key: &PublicKey, registry: &PeerRegistry) {
         let port_opt = { self.peer_ports.write().remove(key) };
         if let Some(port) = port_opt {
             let actions = {
@@ -141,12 +137,12 @@ impl RoutingRuntime {
                 router.do_maintenance();
                 self.collect_actions_locked(&mut router)
             };
-            self.dispatch(actions, registry);
+            self.dispatch(actions, registry).await;
         }
     }
 
     /// Handle a signature response from a peer.
-    pub fn handle_sig_response(
+    pub async fn handle_sig_response(
         &self,
         from: PublicKey,
         res: yggdrasil_wire::RouterSigRes,
@@ -159,11 +155,11 @@ impl RoutingRuntime {
             router.do_maintenance();
             self.collect_actions_locked(&mut router)
         };
-        self.dispatch(actions, registry);
+        self.dispatch(actions, registry).await;
     }
 
     /// Handle an incoming router announcement.
-    pub fn handle_announce(
+    pub async fn handle_announce(
         &self,
         from: PublicKey,
         ann: yggdrasil_wire::RouterAnnounce,
@@ -177,17 +173,17 @@ impl RoutingRuntime {
             }
             self.collect_actions_locked(&mut router)
         };
-        self.dispatch(actions, registry);
+        self.dispatch(actions, registry).await;
     }
 
     /// Periodic router maintenance tick.
-    pub fn maintenance_tick(&self, registry: &PeerRegistry) {
+    pub async fn maintenance_tick(&self, registry: &PeerRegistry) {
         let actions = {
             let mut router = self.router.write();
             router.do_maintenance();
             self.collect_actions_locked(&mut router)
         };
-        self.dispatch(actions, registry);
+        self.dispatch(actions, registry).await;
     }
 
     /// Handle IPv6 packet read from TUN.
@@ -389,13 +385,9 @@ impl RoutingRuntime {
         let mut watermark = notify.watermark;
         if let Some(next) = self.next_hop_for_path(&notify.path, &mut watermark) {
             notify.watermark = watermark;
-            self.send_control_packet(
-                next,
-                notify,
-                WirePacketType::ProtoPathNotify,
-                registry,
-                true,
-            );
+            if let Some(tx) = registry.get(&next) {
+                delivery::best_effort(&tx, next, WirePacketType::ProtoPathNotify, &notify);
+            }
             return;
         }
 
@@ -434,13 +426,9 @@ impl RoutingRuntime {
         let mut watermark = broken.watermark;
         if let Some(next) = self.next_hop_for_path(&broken.path, &mut watermark) {
             broken.watermark = watermark;
-            self.send_control_packet(
-                next,
-                broken,
-                WirePacketType::ProtoPathBroken,
-                registry,
-                true,
-            );
+            if let Some(tx) = registry.get(&next) {
+                delivery::best_effort(&tx, next, WirePacketType::ProtoPathBroken, &broken);
+            }
             return;
         }
 
@@ -475,7 +463,7 @@ impl RoutingRuntime {
 
         if let Some(tx) = registry.get(&dest) {
             // Fallback: direct send to known peer even if path missing
-            self.send_traffic_to_peer(dest, traffic, &tx);
+            delivery::best_effort(&tx, dest, WirePacketType::Traffic, &traffic);
         } else {
             debug!(dest = %hex::encode(&dest.as_bytes()[..8]), "No route to destination");
         }
@@ -500,14 +488,14 @@ impl RoutingRuntime {
         let mut watermark = traffic.watermark;
         if let Some(next) = self.next_hop_for_path(&traffic.path, &mut watermark) {
             traffic.watermark = watermark;
-            
+
             debug!(
                 peer = %hex::encode(&next.as_bytes()[..8]),
                 dest = %hex::encode(&traffic.dest.as_bytes()[..8]),
                 registry_size = registry.len(),
                 "Looking up next hop in peer registry"
             );
-            
+
             if let Some(tx) = registry.get(&next) {
                 let peer_hex = hex::encode(&next.as_bytes()[..8]);
                 let dest_hex = hex::encode(&traffic.dest.as_bytes()[..8]);
@@ -517,7 +505,7 @@ impl RoutingRuntime {
                 } else {
                     debug!(peer = %peer_hex, dest = %dest_hex, "Forwarding traffic to next hop");
                 }
-                self.send_traffic_to_peer(next, traffic, tx.value());
+                delivery::best_effort(&tx, next, WirePacketType::Traffic, &traffic);
             } else {
                 debug!(
                     peer = %hex::encode(&next.as_bytes()[..8]),
@@ -530,56 +518,6 @@ impl RoutingRuntime {
                 dest = %hex::encode(&traffic.dest.as_bytes()[..8]),
                 "Dropping traffic with no route"
             );
-        }
-    }
-
-    fn send_traffic_to_peer(
-        &self,
-        peer: PublicKey,
-        traffic: Traffic,
-        tx: &mpsc::Sender<OutgoingPacket>,
-    ) {
-        let mut payload = Vec::new();
-        if let Err(e) = traffic.wire_encode(&mut payload) {
-            debug!(peer = %hex::encode(&peer.as_bytes()[..8]), error = %e, "Failed to encode traffic packet");
-            return;
-        }
-
-        let packet = OutgoingPacket {
-            packet_type: WirePacketType::Traffic,
-            payload: payload.clone(),
-        };
-
-        debug!(
-            peer = %hex::encode(&peer.as_bytes()[..8]),
-            dest = %hex::encode(&traffic.dest.as_bytes()[..8]),
-            payload_len = payload.len(),
-            "Sending traffic packet to peer channel"
-        );
-
-        self.send_with_backpressure(tx, packet, true, &peer);
-    }
-
-    fn send_with_backpressure(
-        &self,
-        tx: &mpsc::Sender<OutgoingPacket>,
-        packet: OutgoingPacket,
-        allow_drop: bool,
-        peer: &PublicKey,
-    ) {
-        let packet_type = packet.packet_type;
-        match tx.try_send(packet) {
-            Ok(_) => {}
-            Err(TrySendError::Full(packet)) => {
-                if allow_drop {
-                    debug!(peer = %hex::encode(&peer.as_bytes()[..8]), packet_type = ?packet_type, "Dropping packet due to backpressure");
-                } else if let Err(e) = tx.blocking_send(packet) {
-                    debug!(peer = %hex::encode(&peer.as_bytes()[..8]), packet_type = ?packet_type, error = %e, "Failed to deliver packet under backpressure");
-                }
-            }
-            Err(TrySendError::Closed(_)) => {
-                debug!(peer = %hex::encode(&peer.as_bytes()[..8]), packet_type = ?packet_type, "Peer channel closed while sending");
-            }
         }
     }
 
@@ -616,40 +554,13 @@ impl RoutingRuntime {
             .collect()
     }
 
-    fn dispatch(&self, actions: RouterActions, registry: &PeerRegistry) {
-        for (peer, req) in actions.sig_requests {
-            self.send_control(
-                peer,
-                WirePacketType::ProtoSigReq,
-                |buf| req.wire_encode(buf),
-                registry,
-                false,
-            );
-        }
-
-        for (peer, ann) in actions.announcements {
-            self.send_control(
-                peer,
-                WirePacketType::ProtoAnnounce,
-                |buf| ann.wire_encode(buf),
-                registry,
-                false,
-            );
-        }
-
-        for (peer, payload) in actions.blooms {
-            if let Some(tx) = registry.get(&peer) {
-                let packet = OutgoingPacket {
-                    packet_type: WirePacketType::ProtoBloomFilter,
-                    payload,
-                };
-                self.send_with_backpressure(tx.value(), packet, false, &peer);
-            }
-        }
-    }
-
     /// Apply an inbound ProtoBloomFilter payload.
-    pub fn handle_inbound_bloom(&self, from: PublicKey, data: Vec<u8>, registry: &PeerRegistry) {
+    pub async fn handle_inbound_bloom(
+        &self,
+        from: PublicKey,
+        data: Vec<u8>,
+        registry: &PeerRegistry,
+    ) {
         let actions = {
             let mut router = self.router.write();
             if let Err(e) = router.handle_inbound_bloom(&from, &data) {
@@ -658,7 +569,7 @@ impl RoutingRuntime {
             }
             self.collect_actions_locked(&mut router)
         };
-        self.dispatch(actions, registry);
+        self.dispatch(actions, registry).await;
     }
 
     /// Shared router lock for admin snapshots.
@@ -666,75 +577,17 @@ impl RoutingRuntime {
         Arc::clone(&self.router)
     }
 
-    fn send_control<F>(
-        &self,
-        peer: PublicKey,
-        kind: WirePacketType,
-        encode: F,
-        registry: &PeerRegistry,
-        allow_drop: bool,
-    ) where
-        F: FnOnce(&mut Vec<u8>) -> Result<(), WireError>,
-    {
-        if let Some(tx) = registry.get(&peer) {
-            let mut payload = Vec::new();
-            if let Err(e) = encode(&mut payload) {
-                debug!(peer = %hex::encode(&peer.as_bytes()[..8]), error = %e, "Failed to encode control packet");
-                return;
-            }
-
-            let packet = OutgoingPacket {
-                packet_type: kind,
-                payload,
-            };
-
-            self.send_with_backpressure(tx.value(), packet, allow_drop, &peer);
-        } else {
-            trace!(peer = %hex::encode(&peer.as_bytes()[..8]), "No peer channel for control packet");
-        }
-    }
-
-    fn send_control_packet<P>(
-        &self,
-        peer: PublicKey,
-        packet: P,
-        kind: WirePacketType,
-        registry: &PeerRegistry,
-        allow_drop: bool,
-    ) where
-        P: WireEncode,
-    {
-        self.send_control(peer, kind, |buf| packet.wire_encode(buf), registry, allow_drop);
-    }
-
     /// Bloom-multicast a PathLookup: only on-tree peers whose recv filter
     /// matches `lookup.dest` (ironwood `_sendMulticast`).
-    fn broadcast_lookup(
-        &self,
-        lookup: &PathLookup,
-        registry: &PeerRegistry,
-        from: PublicKey,
-    ) {
+    fn broadcast_lookup(&self, lookup: &PathLookup, registry: &PeerRegistry, from: PublicKey) {
         let hops = {
             let router = self.router.read();
             router.multicast_peers_for(&from, &lookup.dest)
         };
         for peer in hops {
-            let Some(tx) = registry.get(&peer) else {
-                continue;
-            };
-            let mut payload = Vec::new();
-            if let Err(e) = lookup.wire_encode(&mut payload) {
-                debug!(peer = %hex::encode(&peer.as_bytes()[..8]), error = %e, "Failed to encode path lookup");
-                continue;
+            if let Some(tx) = registry.get(&peer) {
+                delivery::best_effort(&tx, peer, WirePacketType::ProtoPathLookup, lookup);
             }
-
-            let packet = OutgoingPacket {
-                packet_type: WirePacketType::ProtoPathLookup,
-                payload,
-            };
-
-            self.send_with_backpressure(tx.value(), packet, true, &peer);
         }
     }
 
@@ -787,7 +640,9 @@ fn current_epoch_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use yggdrasil_routing::{RoutingBloom, WireBloom};
     use yggdrasil_types::PrivateKey;
+    use yggdrasil_wire::{WireDecode, WireEncode};
 
     fn sample_ipv6(len: usize) -> Vec<u8> {
         let mut p = vec![0u8; len];
@@ -835,8 +690,8 @@ mod tests {
         encode_bloom(&bloom)
     }
 
-    #[test]
-    fn path_lookup_flood_only_goes_to_peers_whose_recv_bloom_matches() {
+    #[tokio::test]
+    async fn path_lookup_flood_only_goes_to_peers_whose_recv_bloom_matches() {
         let core = Arc::new(Core::with_private_key(PrivateKey::generate()).unwrap());
         let routing = RoutingRuntime::new(Arc::clone(&core));
         let dest = PrivateKey::generate().public_key();
@@ -856,9 +711,15 @@ mod tests {
             router.transform_key(&dest)
         };
         let registry: PeerRegistry = Arc::new(DashMap::new());
-        routing.handle_inbound_bloom(hit_peer, encode_bloom_with_key(&xform), &registry);
-        routing.handle_inbound_bloom(miss_peer, encode_bloom(&RoutingBloom::new()), &registry);
-        routing.handle_inbound_bloom(from_peer, encode_bloom_with_key(&xform), &registry);
+        routing
+            .handle_inbound_bloom(hit_peer, encode_bloom_with_key(&xform), &registry)
+            .await;
+        routing
+            .handle_inbound_bloom(miss_peer, encode_bloom(&RoutingBloom::new()), &registry)
+            .await;
+        routing
+            .handle_inbound_bloom(from_peer, encode_bloom_with_key(&xform), &registry)
+            .await;
 
         let (tx_hit, mut rx_hit) = mpsc::channel(8);
         let (tx_miss, mut rx_miss) = mpsc::channel(8);
@@ -874,7 +735,9 @@ mod tests {
         };
         routing.handle_path_lookup(from_peer, lookup, &registry);
 
-        let hit = rx_hit.try_recv().expect("matching peer must get PathLookup");
+        let hit = rx_hit
+            .try_recv()
+            .expect("matching peer must get PathLookup");
         assert_eq!(hit.packet_type, WirePacketType::ProtoPathLookup);
         let mut slice = hit.payload.as_slice();
         let decoded = PathLookup::wire_decode(&mut slice).unwrap();
@@ -895,5 +758,41 @@ mod tests {
             .expect("originated lookup still bloom-filtered");
         assert_eq!(hit.packet_type, WirePacketType::ProtoPathLookup);
         assert!(rx_miss.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn control_waits_for_capacity_in_order_without_blocking_the_runtime() {
+        let core = Arc::new(Core::with_private_key(PrivateKey::generate()).unwrap());
+        let routing = RoutingRuntime::new(core);
+        let registry: PeerRegistry = Arc::new(DashMap::new());
+        let key = PrivateKey::generate().public_key();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(OutgoingPacket {
+            packet_type: WirePacketType::Dummy,
+            payload: vec![],
+        })
+        .unwrap();
+        registry.insert(key, tx);
+        let actions = RouterActions {
+            sig_requests: vec![(key, yggdrasil_wire::RouterSigReq::new(2, 3))],
+            announcements: vec![],
+            blooms: vec![(key, vec![4, 5])],
+        };
+        let task = tokio::spawn(async move {
+            routing.dispatch(actions, &registry).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(rx.recv().await.unwrap().packet_type, WirePacketType::Dummy);
+            let request = rx.recv().await.unwrap();
+            assert_eq!(request.packet_type, WirePacketType::ProtoSigReq);
+            let bloom = rx.recv().await.unwrap();
+            assert_eq!(bloom.packet_type, WirePacketType::ProtoBloomFilter);
+            assert_eq!(bloom.payload, [4, 5]);
+            task.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 }
