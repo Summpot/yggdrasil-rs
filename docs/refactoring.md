@@ -156,8 +156,42 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   Rust differential tests against `6d03d9d` agreed on 65,536 lookups in
   2,048 graphs and on 8,192 parent selections. Permanent tests cover real
   signed transitions, costs, priority, stale information and loops.
-- [ ] Review signed path encoding, lookup throttling and bloom state.
-- [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
+- [x] Bind each top-level message to its wire tag. Check all 256 byte
+  values, exact signed bytes and truncation. Keep raw payloads for
+  keepalive and bloom messages. Tree, path and traffic codecs now live
+  under `yggdrasil-wire/src/packet/` with unchanged public import paths.
+- [x] Let the router prepare a lookup and claim the first buffered packet
+  once. Both cached and live notifications sign Unix seconds and coordinates.
+  Preserve valid unsolicited notifications and the plain lookup API.
+- [x] Replace all-pairs bloom merging with two passes over tree members.
+  Compare against per-recipient unions for 96 rounds. Preserve delayed
+  bit removal and the 3,600-round refresh. Reject trailing data at ingress.
+  Compared 65,536 inputs with bits-and-blooms v3.7.0 in Go before and
+  after simplifying Murmur3. Keep 18 vectors in the Rust suite.
+- [x] Avoid allocating a set on every IPv6 destination lookup. Exercise
+  collisions, peer retirement and partial-key fallback.
+- [ ] Review build matrices, container identity and release consumers.
+- [ ] Recheck workspace, CLI, platform-specific coverage and public API.
+
+## Routing checkpoint
+
+At `3425c4c` the locked workspace passed 268 tests on Windows and 270
+on Debian. No tests were ignored. The table shows local release-mode
+medians in milliseconds per 2,000 calls on Windows x64. The temporary
+harness used 64 deterministic peer keys and three alternating runs with
+seven samples per build. These isolate specific operations. They do not
+measure network throughput.
+
+| Operation | Prior revision | Before | At `3425c4c` |
+| --- | --- | ---: | ---: |
+| Maintenance with separate roots | `10d1cac` | 20.874 | 2.375 |
+| Lookup via a direct child | `10d1cac` | 27.025 | 9.756 |
+| Collect after draining 4,096 announcements | `e882f8e` | 130.549 | 0.073 |
+| Refresh filters with all peers on the tree | `da013a6` | 440.707 | 17.112 |
+| Known IPv6 destination | `ade8bef` | 4.344 | 0.802 |
+| Unknown node address | `ade8bef` | 11.640 | 3.086 |
+
+## Compatibility decisions
 
 The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
 Existing Rust peers use BLAKE2b-512 over password followed by public key.
