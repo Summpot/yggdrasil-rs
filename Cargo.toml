@@ -28,7 +28,6 @@ yggdrasil-multicast.workspace = true
 yggdrasil-tun.workspace = true
 tokio = { workspace = true, features = ["full"] }
 parking_lot.workspace = true
-dashmap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
@@ -114,7 +113,6 @@ net-route = "0.4"
 # Data structures
 bytes = "1.11"
 parking_lot = "0.12"
-dashmap = "6.1"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

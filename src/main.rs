@@ -31,7 +31,7 @@ use yggdrasil_multicast::{
 use yggdrasil_tun::{TunAdapter, TunConfig};
 
 use cli::{Cli, Commands};
-use routing::{PeerRegistry, RoutingRuntime};
+use routing::RoutingRuntime;
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -194,9 +194,9 @@ async fn run_daemon(config: NodeConfig) -> Result<()> {
 
     // Start links manager
     let links_result = start_links(&config, Arc::clone(&routing), allowed_keys).await?;
-    let (links, peer_registry, incoming_rx) = match links_result {
-        Some((l, r, rx)) => (Some(l), Some(r), Some(rx)),
-        None => (None, None, None),
+    let (links, incoming_rx) = match links_result {
+        Some((l, rx)) => (Some(l), Some(rx)),
+        None => (None, None),
     };
 
     // Connect links to admin server
@@ -273,7 +273,6 @@ async fn run_daemon(config: NodeConfig) -> Result<()> {
         &core,
         Arc::clone(&routing),
         admin_server.as_ref(),
-        peer_registry,
         incoming_rx,
     )
     .await?;
@@ -352,12 +351,11 @@ async fn run_daemon(config: NodeConfig) -> Result<()> {
 }
 
 /// Start the links manager for peer connections.
-/// Returns (Links, PeerRegistry, IncomingPacketReceiver)
 async fn start_links(
     config: &NodeConfig,
     routing: Arc<RoutingRuntime>,
     allowed_keys: Vec<yggdrasil_types::PublicKey>,
-) -> Result<Option<(Arc<Links>, PeerRegistry, mpsc::UnboundedReceiver<Vec<u8>>)>> {
+) -> Result<Option<(Arc<Links>, mpsc::UnboundedReceiver<Vec<u8>>)>> {
     let private_key = routing.core().private_key().clone();
     let (links, mut event_rx) = Links::new(private_key);
     let links = Arc::new(links);
@@ -393,28 +391,23 @@ async fn start_links(
         }
     }
 
-    // Create peer registry for tracking outgoing channels
-    let peer_registry: PeerRegistry = Arc::new(dashmap::DashMap::new());
-    let peer_registry_clone = Arc::clone(&peer_registry);
     let routing_for_peers = Arc::clone(&routing);
     let links_for_events = Arc::clone(&links);
 
     let routing_for_nodeinfo = Arc::clone(&routing);
-    let registry_for_nodeinfo = Arc::clone(&peer_registry);
     routing
         .core()
         .set_session_send(Arc::new(move |key, payload| {
-            routing_for_nodeinfo.send_session_payload(key, payload, &registry_for_nodeinfo);
+            routing_for_nodeinfo.send_session_payload(key, payload);
         }));
 
     // Periodic routing maintenance
     let routing_for_tick = Arc::clone(&routing);
-    let registry_for_tick = Arc::clone(&peer_registry);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
-            routing_for_tick.maintenance_tick(&registry_for_tick).await;
+            routing_for_tick.maintenance_tick().await;
         }
     });
 
@@ -442,28 +435,29 @@ async fn start_links(
                 "Peer connected"
             );
 
-            // Register the outgoing channel for this peer
-            peer_registry_clone.insert(event.public_key, event.outgoing_tx);
-
             // Inform routing about the new peer so announcements and requests can be sent
             routing_for_peers
                 .register_peer(
                     event.public_key,
                     event.peer_port,
                     event.priority,
-                    &peer_registry_clone,
+                    event.outgoing_tx,
                 )
                 .await;
 
             // Spawn a task to handle events from this peer
-            let _peer_key = event.public_key;
-            let peer_registry_inner = Arc::clone(&peer_registry_clone);
+            let key = event.public_key;
+            let port = event.peer_port;
             let routing_for_peer = Arc::clone(&routing_clone);
             let incoming_tx_for_peer = incoming_tx.clone();
             let links_for_peer = Arc::clone(&links_for_events);
             let mut peer_event_rx = event.event_rx;
             tokio::spawn(async move {
+                let mut disconnect_error = None;
                 while let Some(peer_event) = peer_event_rx.recv().await {
+                    if !routing_for_peer.is_current(&key, port) {
+                        break;
+                    }
                     match peer_event {
                         yggdrasil_link::PeerEvent::SigRequest { from, req } => {
                             tracing::trace!(
@@ -482,7 +476,7 @@ async fn start_links(
                                 "Received signature response"
                             );
                             routing_for_peer
-                                .handle_sig_response(from, res, rtt, &peer_registry_inner)
+                                .handle_sig_response(from, port, res, rtt)
                                 .await;
                         }
                         yggdrasil_link::PeerEvent::Announce { from, announce } => {
@@ -493,9 +487,7 @@ async fn start_links(
                                 port = announce.sig_res.port,
                                 "Received router announcement"
                             );
-                            routing_for_peer
-                                .handle_announce(from, announce, &peer_registry_inner)
-                                .await;
+                            routing_for_peer.handle_announce(from, port, announce).await;
                         }
                         yggdrasil_link::PeerEvent::Traffic { from, traffic } => {
                             tracing::trace!(
@@ -508,7 +500,6 @@ async fn start_links(
                             routing_for_peer.handle_incoming_traffic(
                                 from,
                                 traffic,
-                                &peer_registry_inner,
                                 &incoming_tx_for_peer,
                             );
                         }
@@ -519,7 +510,7 @@ async fn start_links(
                                 "Received bloom filter update"
                             );
                             routing_for_peer
-                                .handle_inbound_bloom(from, data, &peer_registry_inner)
+                                .handle_inbound_bloom(from, port, data)
                                 .await;
                         }
                         yggdrasil_link::PeerEvent::PathLookup { from, lookup } => {
@@ -529,7 +520,7 @@ async fn start_links(
                                 dest = %hex::encode(&lookup.dest.as_bytes()[..8]),
                                 "Received path lookup"
                             );
-                            routing_for_peer.handle_path_lookup(from, lookup, &peer_registry_inner);
+                            routing_for_peer.handle_path_lookup(from, lookup);
                         }
                         yggdrasil_link::PeerEvent::PathNotify { from, notify } => {
                             tracing::trace!(
@@ -538,7 +529,7 @@ async fn start_links(
                                 dest = %hex::encode(&notify.dest.as_bytes()[..8]),
                                 "Received path notify"
                             );
-                            routing_for_peer.forward_path_notify(notify, &peer_registry_inner);
+                            routing_for_peer.forward_path_notify(notify);
                         }
                         yggdrasil_link::PeerEvent::PathBroken { from, broken } => {
                             tracing::trace!(
@@ -547,33 +538,27 @@ async fn start_links(
                                 dest = %hex::encode(&broken.dest.as_bytes()[..8]),
                                 "Received path broken"
                             );
-                            routing_for_peer.forward_path_broken(broken, &peer_registry_inner);
+                            routing_for_peer.forward_path_broken(broken);
                         }
-                        yggdrasil_link::PeerEvent::Disconnected {
-                            key,
-                            peer_port,
-                            error,
-                        } => {
-                            tracing::info!(
-                                peer = %hex::encode(&key.as_bytes()[..8]),
-                                error = ?error,
-                                "Peer disconnected"
-                            );
-                            // Remove peer from registry
-                            peer_registry_inner.remove(&key);
-                            routing_for_peer
-                                .peer_disconnected(&key, &peer_registry_inner)
-                                .await;
-                            links_for_peer.cleanup_connection(&key, peer_port, error.clone());
+                        yggdrasil_link::PeerEvent::Disconnected { error, .. } => {
+                            disconnect_error = error;
                             break;
                         }
                     }
                 }
+                // Aborting a peer handler also closes the channel without an
+                // explicit Disconnected event. Retire only this stream.
+                tracing::info!(
+                    peer = %hex::encode(&key.as_bytes()[..8]),
+                    error = ?disconnect_error, "Peer disconnected"
+                );
+                links_for_peer.cleanup_connection(&key, port, disconnect_error);
+                routing_for_peer.peer_disconnected(&key, port).await;
             });
         }
     });
 
-    Ok(Some((links, peer_registry, incoming_rx)))
+    Ok(Some((links, incoming_rx)))
 }
 
 async fn start_multicast(
@@ -682,7 +667,6 @@ async fn start_tun_adapter(
     core: &Arc<Core>,
     routing: Arc<RoutingRuntime>,
     admin_server: Option<&Arc<AdminServer>>,
-    peer_registry: Option<PeerRegistry>,
     incoming_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>>,
 ) -> Result<Option<Arc<TunAdapter>>> {
     let if_name = if config.if_name.is_empty() {
@@ -729,9 +713,9 @@ async fn start_tun_adapter(
 
             // Spawn TUN read loop (outgoing packets)
             let tun_clone = Arc::clone(&tun);
-            let routing_clone = Arc::clone(&routing);
+            let routing_clone = incoming_rx.as_ref().map(|_| routing);
             tokio::spawn(async move {
-                tun_read_loop(tun_clone, routing_clone, peer_registry).await;
+                tun_read_loop(tun_clone, routing_clone).await;
             });
 
             // Spawn TUN write loop (incoming packets from peers)
@@ -755,11 +739,7 @@ async fn start_tun_adapter(
     }
 }
 
-async fn tun_read_loop(
-    tun: Arc<TunAdapter>,
-    routing: Arc<RoutingRuntime>,
-    peer_registry: Option<PeerRegistry>,
-) {
+async fn tun_read_loop(tun: Arc<TunAdapter>, routing: Option<Arc<RoutingRuntime>>) {
     let mut buf = vec![0u8; 65535];
     loop {
         match tun.recv(&mut buf).await {
@@ -809,14 +789,14 @@ async fn tun_read_loop(
                     "Received IPv6 packet from TUN"
                 );
 
-                if let Some(ref registry) = peer_registry {
-                    if let Some(ptb) = routing.handle_outgoing_ipv6_packet(packet, registry) {
+                if let Some(ref routing) = routing {
+                    if let Some(ptb) = routing.handle_outgoing_ipv6_packet(packet) {
                         if let Err(e) = tun.send(&ptb).await {
                             tracing::debug!(error = %e, "Failed to write ICMPv6 Packet Too Big to TUN");
                         }
                     }
                 } else {
-                    tracing::trace!("Peer registry not available, cannot route packet");
+                    tracing::trace!("Links not available, cannot route packet");
                 }
             }
             Err(e) => {
