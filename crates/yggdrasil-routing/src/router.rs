@@ -17,6 +17,7 @@ mod announcements;
 mod control;
 #[cfg(test)]
 mod lookup_tests;
+mod parent;
 mod tree;
 
 /// The main router struct.
@@ -37,10 +38,8 @@ pub struct Router {
     infos: HashMap<PublicKey, RouterInfo>,
     /// Control exchanges belong to the peer, independent of individual ports.
     controls: HashMap<PublicKey, control::PeerControl>,
-    /// Whether we should try to become root (stage 1)
-    do_root1: bool,
-    /// Whether we should try to become root (stage 2)
-    do_root2: bool,
+    /// Start as a root unless another node offers a better tree.
+    root_due: bool,
     /// Encoded `ProtoBloomFilter` payloads waiting to be sent.
     pending_blooms: Vec<(PublicKey, Vec<u8>)>,
 }
@@ -70,8 +69,7 @@ impl Router {
             pathfinder: Pathfinder::new(config),
             infos: HashMap::new(),
             controls: HashMap::new(),
-            do_root1: false,
-            do_root2: true, // Start by trying to become root
+            root_due: true,
             pending_blooms: Vec::new(),
         }
     }
@@ -144,31 +142,6 @@ impl Router {
         self.pathfinder.mark_broken(dest);
     }
 
-    /// Walk ancestry from `dest` toward the root, recording distance.
-    ///
-    /// Returns `None` when the walk loops or does not terminate at a
-    /// self-announced root.
-    fn get_root_and_dists(&self, dest: &PublicKey) -> Option<(PublicKey, HashMap<PublicKey, u64>)> {
-        let mut dists = HashMap::new();
-        let mut next = *dest;
-        let mut dist = 0u64;
-        loop {
-            if dists.contains_key(&next) {
-                return None;
-            }
-            if let Some(info) = self.infos.get(&next) {
-                dists.insert(next, dist);
-                if info.parent == next {
-                    return Some((next, dists));
-                }
-                dist += 1;
-                next = info.parent;
-            } else {
-                return None;
-            }
-        }
-    }
-
     /// Find a known public key that corresponds to the given Yggdrasil IPv6 address.
     ///
     /// This checks all known router infos and currently connected peers, returning
@@ -212,8 +185,7 @@ impl Router {
 
     /// Perform maintenance tasks.
     pub fn do_maintenance(&mut self) {
-        self.do_root2 = self.do_root2 || self.do_root1;
-        self.fix();
+        self.maintain_parent();
         self.bloom_maintenance();
 
         // Clean up pathfinder
@@ -313,120 +285,6 @@ impl Router {
     /// Install a pathfinder path (admin/tests).
     pub fn install_path(&mut self, dest: PublicKey, path: Vec<PeerPort>, seq: u64) {
         self.pathfinder.install_path(dest, path, seq);
-    }
-
-    /// Fix our routing state (select parent, become root if needed).
-    fn fix(&mut self) {
-        let mut best_root = self.public_key;
-        let mut best_parent = self.public_key;
-        let mut best_cost = u64::MAX;
-
-        // Check current parent, but only keep it when ancestry reaches a confirmed root.
-        if let Some(self_info) = self.infos.get(&self.public_key).cloned() {
-            if self.peers.is_connected(&self_info.parent) {
-                if let Some((root, dists)) = self.get_root_and_dists(&self.public_key) {
-                    if root.less(&best_root) {
-                        if let Some(peers) = self.peers.get_by_key(&self_info.parent) {
-                            let mut cost = u64::MAX;
-                            for info in peers.values() {
-                                let c = dists
-                                    .get(&root)
-                                    .copied()
-                                    .unwrap_or(0)
-                                    .saturating_mul(info.cost());
-                                if c < cost {
-                                    cost = c;
-                                }
-                            }
-                            best_root = root;
-                            best_parent = self_info.parent;
-                            best_cost = cost;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Check if any peer offers a better root/parent.
-        for (&pk, peer) in &self.controls {
-            if peer.response.is_none() || !self.infos.contains_key(&pk) {
-                continue;
-            }
-
-            let Some((peer_root, peer_dists)) = self.get_root_and_dists(&pk) else {
-                continue;
-            };
-            if peer_dists.contains_key(&self.public_key) {
-                continue;
-            }
-
-            let mut cost = u64::MAX;
-            if let Some(peers) = self.peers.get_by_key(&pk) {
-                for info in peers.values() {
-                    let c = peer_dists
-                        .get(&peer_root)
-                        .copied()
-                        .unwrap_or(0)
-                        .saturating_add(1)
-                        .saturating_mul(info.cost());
-                    if c < cost {
-                        cost = c;
-                    }
-                }
-            }
-
-            if peer_root.less(&best_root) {
-                best_root = peer_root;
-                best_parent = pk;
-                best_cost = cost;
-            } else if peer_root != best_root {
-                continue;
-            }
-
-            let current_parent = self
-                .infos
-                .get(&self.public_key)
-                .map(|i| i.parent)
-                .unwrap_or(self.public_key);
-            if best_parent != current_parent && cost < best_cost {
-                best_root = peer_root;
-                best_parent = pk;
-                best_cost = cost;
-            }
-        }
-
-        // Decide what to do
-        let current_parent = self
-            .infos
-            .get(&self.public_key)
-            .map(|i| i.parent)
-            .unwrap_or(self.public_key);
-
-        if self.do_root1 || self.do_root2 || current_parent != best_parent {
-            if best_root != self.public_key {
-                // Try to use the response from best_parent
-                if let Some(res) = self
-                    .controls
-                    .get(&best_parent)
-                    .and_then(|p| p.response.clone())
-                {
-                    if self.use_response(&best_parent, &res) {
-                        self.do_root1 = false;
-                        self.do_root2 = false;
-                        self.send_requests();
-                    }
-                }
-            } else if self.do_root2 {
-                // Become root
-                if self.become_root() {
-                    self.do_root1 = false;
-                    self.do_root2 = false;
-                    self.send_requests();
-                }
-            } else if !self.do_root1 {
-                self.do_root1 = true;
-            }
-        }
     }
 }
 

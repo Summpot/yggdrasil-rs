@@ -156,3 +156,82 @@ fn queued_changes_coalesce_without_echoing_the_latest_relay_or_subject() {
     }
     assert!(r.collect_announcements().is_empty());
 }
+
+fn respond(r: &mut Router, node: &PrivateKey, port: u64, rtt: u64) {
+    let key = node.public_key();
+    let (_, req) = r
+        .pending_requests()
+        .into_iter()
+        .find(|(peer, _)| *peer == key)
+        .unwrap();
+    let res = RouterSigRes::signed(req, port, r.public_key(), node);
+    r.handle_sig_response(&key, &res, Duration::from_millis(rtt));
+}
+
+#[test]
+fn keep_the_incumbent_until_it_disconnects_or_a_smaller_root_is_confirmed() {
+    let mut keys = [1, 2, 3, 4, 5].map(|value| PrivateKey::from_seed(&[value; 32]));
+    keys.sort_by_key(|k| *k.public_key().as_bytes());
+    let [small, root, first, second, local] = keys;
+    let mut r = router(local);
+    let a = first.public_key();
+    let b = second.public_key();
+    r.add_peer_with_port(a, 1, 0);
+    r.add_peer_with_port(b, 2, 0);
+    assert!(r.handle_announce(&a, &announcement(&root, &root, 1, 3)));
+    assert!(r.handle_announce(&a, &announcement(&first, &root, 1, 3)));
+    assert!(r.handle_announce(&b, &announcement(&second, &root, 1, 3)));
+    respond(&mut r, &first, 11, 20);
+    respond(&mut r, &second, 12, 80);
+    r.do_maintenance();
+    assert_eq!(
+        r.get_root_and_path(r.public_key()),
+        (root.public_key(), vec![7, 11])
+    );
+
+    // Even a cheaper path to the same root should not cause reparenting.
+    r.remove_peer(&b, 2);
+    r.add_peer_with_port(b, 2, 0);
+    respond(&mut r, &second, 12, 1);
+    r.do_maintenance();
+    assert_eq!(
+        r.get_root_and_path(r.public_key()),
+        (root.public_key(), vec![7, 11])
+    );
+    r.remove_peer(&a, 1);
+    r.do_maintenance();
+    assert_eq!(
+        r.get_root_and_path(r.public_key()),
+        (root.public_key(), vec![7, 12])
+    );
+
+    // A smaller root must be considered even if the link costs more.
+    r.add_peer_with_port(small.public_key(), 3, 0);
+    assert!(r.handle_announce(&small.public_key(), &announcement(&small, &small, 1, 3)));
+    respond(&mut r, &small, 13, 500);
+    r.do_maintenance();
+    assert_eq!(
+        r.get_root_and_path(r.public_key()),
+        (small.public_key(), vec![13])
+    );
+}
+
+#[test]
+fn a_child_cannot_become_our_parent_after_we_lose_our_link_to_the_root() {
+    let (root, local) = ordered_pair();
+    let child = PrivateKey::generate();
+    let peer = root.public_key();
+    let mut r = router(local.clone());
+    r.add_peer_with_port(peer, 1, 0);
+    r.add_peer_with_port(child.public_key(), 2, 0);
+    assert!(r.handle_announce(&peer, &announcement(&root, &root, 1, 3)));
+    respond(&mut r, &root, 3, 10);
+    r.do_maintenance();
+    assert!(r.handle_announce(&child.public_key(), &announcement(&child, &local, 1, 3)));
+    respond(&mut r, &child, 4, 1);
+    r.remove_peer(&peer, 1);
+    r.do_maintenance();
+    assert_eq!(r.get_root_and_path(r.public_key()), (peer, vec![3]));
+    r.do_maintenance();
+    assert_eq!(r.get_ancestry(r.public_key()), [local.public_key()]);
+}
