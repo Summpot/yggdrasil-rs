@@ -20,14 +20,20 @@ pub struct SessionStats {
     pub tx_bytes: u64,
 }
 
+type Session = Arc<RwLock<SessionInfo>>;
+
 // A peer has either a single replaceable message or an active session.
 // The map lock protects promotion. Established peers have independent locks.
 enum PeerSession {
     Pending(Box<SessionBuffer>),
-    Active(Arc<RwLock<SessionInfo>>),
+    Active(Session),
 }
 
 impl PeerSession {
+    fn holds(&self, session: &Session) -> bool {
+        matches!(self, Self::Active(current) if Arc::ptr_eq(session, current))
+    }
+
     fn pending() -> Self {
         let (current_pub, current_priv) = box_crypto::generate_keypair();
         let (next_pub, next_priv) = box_crypto::generate_keypair();
@@ -83,24 +89,18 @@ impl SessionManager {
         pub_key: &PublicKey,
         init: &SessionInit,
     ) -> (Arc<RwLock<SessionInfo>>, Option<SessionBuffer>) {
-        self.with_session_for_init(pub_key, init, |session, buffer| (session, buffer))
-    }
-
-    // Complete the first update before publishing a new session. Otherwise a
-    // duplicate Ack can win the sequence check without receiving the buffer.
-    fn with_session_for_init<T>(
-        &self,
-        pub_key: &PublicKey,
-        init: &SessionInit,
-        update: impl FnOnce(Arc<RwLock<SessionInfo>>, Option<SessionBuffer>) -> T,
-    ) -> T {
         let mut peers = self.peers.write();
         if let Some(PeerSession::Active(session)) = peers.get(pub_key) {
-            let session = Arc::clone(session);
-            drop(peers);
-            return update(session, None);
+            return (Arc::clone(session), None);
         }
+        Self::promote(&mut peers, pub_key, init)
+    }
 
+    fn promote(
+        peers: &mut HashMap<PublicKey, PeerSession>,
+        pub_key: &PublicKey,
+        init: &SessionInit,
+    ) -> (Session, Option<SessionBuffer>) {
         let mut info = SessionInfo::new(*pub_key, init.current, init.next, init.seq);
         let buffer = match peers.remove(pub_key) {
             Some(PeerSession::Pending(buf)) => {
@@ -114,9 +114,50 @@ impl SessionManager {
             _ => None,
         };
         let session = Arc::new(RwLock::new(info));
-        let result = update(Arc::clone(&session), buffer);
-        peers.insert(*pub_key, PeerSession::Active(session));
-        result
+        peers.insert(*pub_key, PeerSession::Active(Arc::clone(&session)));
+        (session, buffer)
+    }
+
+    // Never wait for an existing session under the map lock. Cleanup may
+    // retire it while we're waiting, so recheck identity before using it.
+    fn with_active<T>(
+        &self,
+        key: &PublicKey,
+        update: impl FnOnce(&mut SessionInfo) -> T,
+    ) -> Option<T> {
+        while let Some(session) = self.get_session(key) {
+            let mut info = session.write();
+            if self
+                .peers
+                .read()
+                .get(key)
+                .is_some_and(|peer| peer.holds(&session))
+            {
+                return Some(update(&mut info));
+            }
+        }
+        None
+    }
+
+    fn with_session_for_init<T>(
+        &self,
+        key: &PublicKey,
+        init: &SessionInit,
+        mut update: impl FnMut(&mut SessionInfo, Option<SessionBuffer>) -> T,
+    ) -> T {
+        loop {
+            if let Some(result) = self.with_active(key, |info| update(info, None)) {
+                return result;
+            }
+            let mut peers = self.peers.write();
+            if matches!(peers.get(key), Some(PeerSession::Active(_))) {
+                continue;
+            }
+            // Finish the first update under the map lock. No one can hold
+            // this new session yet, and a competing Ack cannot steal its data.
+            let (session, buffer) = Self::promote(&mut peers, key, init);
+            return update(&mut session.write(), buffer);
+        }
     }
 
     /// Handle incoming session data.
@@ -187,8 +228,7 @@ impl SessionManager {
             key_seq = init.key_seq,
             "Session: Processing Init message"
         );
-        self.with_session_for_init(pub_key, init, |session, buf| {
-            let mut info = session.write();
+        self.with_session_for_init(pub_key, init, |info, buf| {
             if !info.handle_init(init) {
                 return HandleResult::Ignored;
             }
@@ -202,8 +242,8 @@ impl SessionManager {
     }
 
     fn handle_ack(&self, pub_key: &PublicKey, ack: &crate::SessionAck) -> HandleResult {
-        self.with_session_for_init(pub_key, &ack.inner, |session, buffer| {
-            if !session.write().handle_ack(ack) {
+        self.with_session_for_init(pub_key, &ack.inner, |info, buffer| {
+            if !info.handle_ack(ack) {
                 return HandleResult::Ignored;
             }
 
@@ -218,8 +258,7 @@ impl SessionManager {
     }
 
     fn handle_traffic(&self, pub_key: &PublicKey, msg: &[u8]) -> HandleResult {
-        if let Some(PeerSession::Active(session)) = self.peers.read().get(pub_key) {
-            let mut info = session.write();
+        self.with_active(pub_key, |info| {
             tracing::debug!(
                 from = %hex::encode(&pub_key.as_bytes()[..8]),
                 recv_nonce = info.recv_nonce,
@@ -257,7 +296,8 @@ impl SessionManager {
                     HandleResult::Error
                 }
             }
-        } else {
+        })
+        .unwrap_or_else(|| {
             tracing::warn!(
                 from = %hex::encode(&pub_key.as_bytes()[..8]),
                 "Session: No session found for traffic, sending ephemeral Init"
@@ -270,44 +310,38 @@ impl SessionManager {
                 dest: *pub_key,
                 init,
             }
-        }
+        })
     }
 
     /// Encrypt and send data to a peer.
     pub fn write_to(&self, to_key: PublicKey, msg: Vec<u8>) -> WriteResult {
-        if let Some(PeerSession::Active(session)) = self.peers.read().get(&to_key) {
-            return Self::encrypt_traffic(to_key, session, &msg);
-        }
-
-        // A concurrent handshake may have completed while acquiring the write lock.
-        let mut peers = self.peers.write();
-        match peers.entry(to_key).or_insert_with(PeerSession::pending) {
-            PeerSession::Active(session) => {
-                let session = Arc::clone(session);
-                drop(peers);
-                Self::encrypt_traffic(to_key, &session, &msg)
+        loop {
+            if let Some(result) =
+                self.with_active(&to_key, |info| Self::encrypt_traffic(to_key, info, &msg))
+            {
+                return result;
             }
-            PeerSession::Pending(buf) => {
-                tracing::debug!(
-                    dest = %hex::encode(&to_key.as_bytes()[..8]),
-                    msg_len = msg.len(),
-                    "Session: No session exists, buffering and sending Init"
-                );
-                buf.data = Some(msg);
-                WriteResult::NeedInit {
-                    dest: to_key,
-                    init: buf.init.clone(),
-                }
-            }
+            let mut peers = self.peers.write();
+            let PeerSession::Pending(buf) =
+                peers.entry(to_key).or_insert_with(PeerSession::pending)
+            else {
+                // A concurrent handshake completed while acquiring the map.
+                continue;
+            };
+            tracing::debug!(
+                dest = %hex::encode(&to_key.as_bytes()[..8]),
+                msg_len = msg.len(),
+                "Session: No session exists, buffering and sending Init"
+            );
+            buf.data = Some(msg);
+            return WriteResult::NeedInit {
+                dest: to_key,
+                init: buf.init.clone(),
+            };
         }
     }
 
-    fn encrypt_traffic(
-        to_key: PublicKey,
-        session: &RwLock<SessionInfo>,
-        msg: &[u8],
-    ) -> WriteResult {
-        let mut info = session.write();
+    fn encrypt_traffic(to_key: PublicKey, info: &mut SessionInfo, msg: &[u8]) -> WriteResult {
         tracing::debug!(
             dest = %hex::encode(&to_key.as_bytes()[..8]),
             msg_len = msg.len(),
@@ -323,23 +357,30 @@ impl SessionManager {
         WriteResult::Send { data }
     }
 
-    /// Return a snapshot of all active sessions for observability.
-    pub fn list_sessions(&self) -> Vec<SessionStats> {
+    fn active_sessions(&self) -> Vec<(PublicKey, Session)> {
         self.peers
             .read()
             .iter()
-            .filter_map(|(peer, state)| {
-                let PeerSession::Active(session) = state else {
-                    return None;
-                };
+            .filter_map(|(key, state)| match state {
+                PeerSession::Active(session) => Some((*key, Arc::clone(session))),
+                PeerSession::Pending(_) => None,
+            })
+            .collect()
+    }
+
+    /// Return a snapshot of all active sessions for observability.
+    pub fn list_sessions(&self) -> Vec<SessionStats> {
+        self.active_sessions()
+            .into_iter()
+            .map(|(peer, session)| {
                 let info = session.read();
-                Some(SessionStats {
-                    peer: *peer,
+                SessionStats {
+                    peer,
                     since: info.since,
                     last_activity: info.last_activity,
                     rx_bytes: info.rx,
                     tx_bytes: info.tx,
-                })
+                }
             })
             .collect()
     }
@@ -360,12 +401,18 @@ impl SessionManager {
 
     /// Clean up expired sessions and buffers.
     pub fn cleanup(&self) {
-        self.peers.write().retain(|_, state| match state {
-            PeerSession::Pending(buf) => !buf.is_expired(SESSION_TIMEOUT),
-            PeerSession::Active(session) => {
-                session.read().last_activity.elapsed() < SESSION_TIMEOUT
-            }
+        self.peers.write().retain(|_, state| {
+            !matches!(state, PeerSession::Pending(buf) if buf.is_expired(SESSION_TIMEOUT))
         });
+        for (key, session) in self.active_sessions() {
+            let info = session.read();
+            if info.last_activity.elapsed() >= SESSION_TIMEOUT {
+                let mut peers = self.peers.write();
+                if peers.get(&key).is_some_and(|peer| peer.holds(&session)) {
+                    peers.remove(&key);
+                }
+            }
+        }
     }
 }
 
@@ -397,4 +444,84 @@ pub enum WriteResult {
     Send { data: Vec<u8> },
     /// Need to send init first, data is buffered.
     NeedInit { dest: PublicKey, init: SessionInit },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, time::Duration};
+
+    // Public callers can keep a guard on an established session. No other
+    // peer should be locked out of the manager while we wait for that guard.
+    #[test]
+    fn a_busy_session_does_not_block_other_peers() {
+        let sessions = SessionManager::new(SecretKey::generate());
+        let busy = SecretKey::generate().public_key();
+        let other = SecretKey::generate().public_key();
+        let init = SessionInit::new(&Default::default(), &Default::default(), 0);
+        let (session, _) = sessions.session_for_init(&busy, &init);
+        for operation in ["write", "receive", "init", "list", "cleanup"] {
+            std::thread::scope(|scope| {
+                let guard = session.write();
+                let worker = scope.spawn(|| match operation {
+                    "write" => {
+                        sessions.write_to(busy, vec![1]);
+                    }
+                    "receive" => {
+                        sessions.handle_data(&busy, &[SessionType::Traffic as u8]);
+                    }
+                    "init" => {
+                        sessions.handle_init(&busy, &init);
+                    }
+                    "list" => {
+                        sessions.list_sessions();
+                    }
+                    _ => sessions.cleanup(),
+                });
+                let deadline = Instant::now() + Duration::from_secs(2);
+                // Ensure the worker has reached this session before
+                // running a second request. Avoid timing assumptions.
+                while !worker.is_finished() && Arc::strong_count(&session) == 2 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                let mgr = &sessions;
+                let (done, check) = mpsc::channel();
+                scope.spawn(move || {
+                    let result = mgr.write_to(other, vec![2]);
+                    let _ = done.send(matches!(result, WriteResult::NeedInit { .. }));
+                });
+                let result = check.recv_timeout(Duration::from_secs(2));
+                drop(guard);
+                assert_eq!(result, Ok(true), "waiting for {operation}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_blocked_writer_rechecks_the_session_after_retirement() {
+        let sessions = SessionManager::new(SecretKey::generate());
+        let key = SecretKey::generate().public_key();
+        let init = SessionInit::new(&Default::default(), &Default::default(), 0);
+        let (old, _) = sessions.session_for_init(&key, &init);
+        std::thread::scope(|scope| {
+            let guard = old.write();
+            let writer = scope.spawn(|| sessions.write_to(key, vec![42]));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&old) == 2 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            sessions
+                .peers
+                .try_write_for(Duration::from_secs(2))
+                .unwrap()
+                .remove(&key);
+            let (new, _) = sessions.session_for_init(&key, &init);
+            drop(guard);
+            assert!(matches!(writer.join().unwrap(), WriteResult::Send { .. }));
+            assert_eq!(old.read().tx, 0);
+            assert_eq!(new.read().tx, 1);
+        });
+    }
 }
