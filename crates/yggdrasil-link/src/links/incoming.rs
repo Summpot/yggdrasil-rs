@@ -2,7 +2,7 @@
 //! listeners. Pending handshakes belong to their accept loop. Established
 //! peers have a separate lifetime.
 use std::net::SocketAddr;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use super::admission::Peer;
+use super::admission::{Admission, Peer};
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::quic::{accept_stream, create_server_endpoint};
@@ -19,7 +19,7 @@ use crate::websocket::accept_ygg_websocket_or_health;
 use yggdrasil_types::PublicKey;
 
 struct Incoming {
-    owner: Weak<Links>,
+    admission: Admission<'static>,
     protocol: String,
     priority: u8,
     password: Vec<u8>,
@@ -34,8 +34,15 @@ impl Links {
         sintf: &str,
         password: &[u8],
     ) -> Result<u16, LinkError> {
-        self.listen_tcp(addr, sintf, "tls".into(), 0, password.to_vec())
-            .await
+        self.listen_tcp(
+            self.task_admission()?,
+            addr,
+            sintf,
+            "tls".into(),
+            0,
+            password.to_vec(),
+        )
+        .await
     }
 
     /// Validate options before binding. The original URI is an alias for the bound socket.
@@ -44,6 +51,7 @@ impl Links {
         let protocol = endpoint.scheme()?.to_ascii_lowercase();
         match protocol.as_str() {
             "tcp" | "tls" | "ws" | "wss" => {
+                let admission = self.task_admission()?;
                 let addr = endpoint.resolve().await?;
                 // TLS listeners have always advertised zero, including multicast.
                 let priority = if protocol == "tls" {
@@ -51,8 +59,15 @@ impl Links {
                 } else {
                     endpoint.options.priority
                 };
-                self.listen_tcp(addr, uri, protocol, priority, endpoint.options.password)
-                    .await
+                self.listen_tcp(
+                    admission,
+                    addr,
+                    uri,
+                    protocol,
+                    priority,
+                    endpoint.options.password,
+                )
+                .await
             }
             "quic" => self.listen_quic(endpoint).await,
             #[cfg(unix)]
@@ -66,20 +81,21 @@ impl Links {
 
     async fn listen_tcp(
         self: &Arc<Self>,
+        admission: Admission<'static>,
         addr: SocketAddr,
         alias: &str,
         protocol: String,
         priority: u8,
         password: Vec<u8>,
     ) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
+        let identity = Arc::clone(&admission.identity);
         let acceptor =
             matches!(protocol.as_str(), "tls" | "wss").then(|| identity.acceptor.clone());
         let listener = TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
         let bound = format!("{protocol}://{local}");
         let incoming = Arc::new(Incoming {
-            owner: Arc::downgrade(self),
+            admission,
             protocol,
             priority,
             password,
@@ -112,13 +128,14 @@ impl Links {
     }
 
     async fn listen_quic(self: &Arc<Self>, uri: PeerUri) -> Result<u16, LinkError> {
+        let admission = self.task_admission()?;
         let addr = uri.resolve().await?;
-        let identity = self.identity()?;
+        let identity = Arc::clone(&admission.identity);
         let endpoint =
             create_server_endpoint(addr, identity.cert.clone(), identity.key.clone_key())?;
         let local = endpoint.local_addr()?;
         let incoming = Arc::new(Incoming {
-            owner: Arc::downgrade(self),
+            admission,
             protocol: "quic".into(),
             priority: uri.options.priority,
             password: uri.options.password,
@@ -152,11 +169,12 @@ impl Links {
 
     #[cfg(unix)]
     fn listen_unix(self: &Arc<Self>, uri: PeerUri) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
+        let admission = self.task_admission()?;
+        let identity = Arc::clone(&admission.identity);
         let path = uri.unix_path()?;
         let listener = crate::unix::bind_listener(std::path::Path::new(path))?;
         let incoming = Arc::new(Incoming {
-            owner: Arc::downgrade(self),
+            admission,
             protocol: "unix".into(),
             priority: uri.options.priority,
             password: uri.options.password.clone(),
@@ -227,7 +245,7 @@ impl Incoming {
 
     async fn adopt<S>(
         &self,
-        mut stream: S,
+        stream: S,
         uri: String,
         remote: SocketAddr,
         local: SocketAddr,
@@ -235,22 +253,23 @@ impl Incoming {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        // Hold no strong manager reference while waiting for the remote.
-        let owner = || self.owner.upgrade().ok_or(LinkError::Closed);
-        let pending = owner()?.prepare(Peer {
-            uri: &uri,
-            protocol: &self.protocol,
-            remote,
-            local,
-            link_type: LinkType::Incoming,
-            priority: self.priority,
-            password: &self.password,
-            pins: &self.pins,
-            retry: None,
-            outbound: false,
-        })?;
-        let metadata = pending.authenticate(&mut stream).await?;
-        owner()?.publish(pending, metadata, stream)?;
+        self.admission
+            .establish(
+                stream,
+                Peer {
+                    uri: &uri,
+                    protocol: &self.protocol,
+                    remote,
+                    local,
+                    link_type: LinkType::Incoming,
+                    priority: self.priority,
+                    password: &self.password,
+                    pins: &self.pins,
+                    retry: None,
+                    outbound: false,
+                },
+            )
+            .await?;
         Ok(())
     }
 }

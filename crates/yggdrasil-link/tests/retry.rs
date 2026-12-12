@@ -80,3 +80,25 @@ async fn temporary_disconnect_keeps_configured_retries() {
     .unwrap();
     links.stop();
 }
+
+#[tokio::test]
+async fn an_unanswered_retry_cannot_keep_the_manager_alive() {
+    let (uri, tcp) = listener().await;
+    let links = Arc::new(Links::new(PrivateKey::generate()).0);
+    links.start().await.unwrap();
+    links.spawn_persistent_peer(uri, String::new());
+    let mut stream = timeout(Duration::from_secs(3), async {
+        let (mut stream, _) = tcp.accept().await.unwrap();
+        stream.read_u8().await.unwrap();
+        stream
+    })
+    .await
+    .unwrap();
+    let owner = Arc::downgrade(&links);
+    drop(links);
+    assert!(owner.upgrade().is_none(), "retry still owns manager");
+    timeout(Duration::from_secs(2), stream.read_to_end(&mut Vec::new()))
+        .await
+        .expect("retry still owns the socket")
+        .ok();
+}

@@ -201,3 +201,36 @@ async fn the_stream_records_its_own_round_trip_before_notifying_routing() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn a_websocket_upgrade_cannot_cross_a_manager_restart() {
+    use tokio::net::TcpListener;
+    use yggdrasil_link::websocket::accept_ygg_websocket;
+    let (links, mut events) = Links::new(PrivateKey::generate());
+    links.start().await.unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("ws://{}/", tcp.local_addr().unwrap());
+    let key = PrivateKey::generate();
+    let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            links.connect_uri(&uri, "", LinkType::Persistent, 0, &[]),
+            async {
+                let (stream, _) = tcp.accept().await.unwrap();
+                links.stop();
+                links.start().await.unwrap();
+                let mut ws = accept_ygg_websocket(stream).await.unwrap();
+                // It is valid to retire the attempt before any peer metadata is sent.
+                let _ = perform_handshake(&mut ws, &key, 0, &[]).await;
+            }
+        )
+    })
+    .await
+    .unwrap();
+    assert!(
+        result.is_err(),
+        "stale transport registered in the new manager"
+    );
+    assert!(events.try_recv().is_err());
+    assert_eq!(links.connection_count(), 0);
+    links.stop();
+}

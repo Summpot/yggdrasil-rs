@@ -70,9 +70,9 @@ async fn retry(owner: Weak<Links>, endpoint: PeerUri, sintf: String) {
     let uri = &endpoint.raw;
     loop {
         let Some(links) = owner.upgrade() else { return };
-        if !links.is_running() {
+        let Ok(admission) = links.task_admission() else {
             return;
-        }
+        };
         let state = {
             let map = links.links.read();
             let Some(state) = map.get(uri).filter(|s| s.owns_retry(id)) else {
@@ -93,7 +93,8 @@ async fn retry(owner: Weak<Links>, endpoint: PeerUri, sintf: String) {
             // A standalone consumer might not drain disconnect events.
             links.cleanup_connection(&key, port, None);
         }
-        match links
+        drop(links);
+        match admission
             .dial(&endpoint, &sintf, LinkType::Persistent, Some(id))
             .await
         {
@@ -108,6 +109,7 @@ async fn retry(owner: Weak<Links>, endpoint: PeerUri, sintf: String) {
             }
             Err(error) => {
                 {
+                    let Some(links) = owner.upgrade() else { return };
                     let mut map = links.links.write();
                     let Some(state) = map.get_mut(uri).filter(|s| s.owns_retry(id)) else {
                         return;
@@ -117,7 +119,6 @@ async fn retry(owner: Weak<Links>, endpoint: PeerUri, sintf: String) {
                     }
                 }
                 debug!(uri = %endpoint_for_log(uri), %error, "Persistent peer connect failed");
-                drop(links);
                 sleep(backoff).await;
                 backoff = backoff.saturating_mul(2).min(endpoint.options.max_backoff);
             }

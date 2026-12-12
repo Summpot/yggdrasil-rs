@@ -1,12 +1,12 @@
 //! Check identity on the stream, then publish one connection under the
 //! registry lock. Never hold a manager lock across the network handshake.
 use std::net::SocketAddr;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, Weak, atomic::Ordering};
 use std::time::Instant;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::{debug, info};
-use yggdrasil_types::{PrivateKey, PublicKey};
+use yggdrasil_types::{PeerPort, PublicKey};
 
 use super::server::TlsIdentity;
 use super::uri::stream_pins;
@@ -30,29 +30,91 @@ pub(super) struct Peer<'a> {
     pub retry: Option<tokio::task::Id>,
 }
 
-pub(super) struct Pending<'a> {
-    peer: Peer<'a>,
-    identity: Arc<TlsIdentity>,
-    key: Arc<PrivateKey>,
+/// One attempt or listener belongs to the startup that initiated it.
+/// Background I/O must not keep the manager (and its own task) alive.
+pub(super) struct Admission<'a> {
+    owner: Owner<'a>,
+    pub(super) identity: Arc<TlsIdentity>,
 }
 
-impl Pending<'_> {
-    pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
+enum Owner<'a> {
+    Caller(&'a Links),
+    Task(Weak<Links>),
+}
+
+impl Admission<'_> {
+    /// Only synchronous work can borrow the registry. Check the generation
+    /// under the same read lock used to exclude stop during publication.
+    fn current<T>(&self, run: impl FnOnce(&Links) -> Result<T, LinkError>) -> Result<T, LinkError> {
+        let owner;
+        let links = match &self.owner {
+            Owner::Caller(links) => *links,
+            Owner::Task(weak) => {
+                owner = weak.upgrade().ok_or(LinkError::Closed)?;
+                &owner
+            }
+        };
+        let server = links.server.read();
+        if !server
+            .as_ref()
+            .is_some_and(|s| Arc::ptr_eq(&s.identity, &self.identity))
+        {
+            return Err(LinkError::Protocol("not started".into()));
+        }
+        run(links)
+    }
+
+    pub(super) async fn establish<S>(
         &self,
-        stream: &mut S,
-    ) -> Result<VersionMetadata, LinkError> {
-        let metadata = perform_handshake(stream, &self.key, self.peer.priority, self.peer.password)
+        mut stream: S,
+        peer: Peer<'_>,
+    ) -> Result<PublicKey, LinkError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        // Reject known duplicates before doing I/O. Publication must check
+        // again because another connection may win during the handshake.
+        let key = self.current(|links| {
+            if links
+                .links
+                .read()
+                .get(peer.uri)
+                .is_some_and(|state| state.conn.is_some())
+            {
+                return Err(LinkError::Protocol("already connected".into()));
+            }
+            Ok(Arc::clone(&links.private_key))
+        })?;
+        let metadata = perform_handshake(&mut stream, &key, peer.priority, peer.password)
             .await
             .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        let pins = self.peer.pins;
-        if !pins.is_empty() && !pins.contains(&metadata.public_key) {
+        let remote = metadata.public_key;
+        if !peer.pins.is_empty() && !peer.pins.contains(&remote) {
             return Err(LinkError::PinnedKey);
         }
-        Ok(metadata)
+        let (peer_port, ipv6_addr) =
+            self.current(|links| links.publish(&peer, metadata, stream))?;
+        info!(peer = %hex::encode(&remote.as_bytes()[..8]), addr = %ipv6_addr,
+            source = %peer.local, peer_port, protocol = peer.protocol, outbound = peer.outbound, "Connected");
+        Ok(remote)
     }
 }
 
 impl Links {
+    pub(super) fn admission(&self) -> Result<Admission<'_>, LinkError> {
+        Ok(Admission {
+            owner: Owner::Caller(self),
+            identity: self.identity()?,
+        })
+    }
+
+    pub(super) fn task_admission(self: &Arc<Self>) -> Result<Admission<'static>, LinkError> {
+        Ok(Admission {
+            owner: Owner::Task(Arc::downgrade(self)),
+            identity: self.identity()?,
+        })
+    }
+
     /// Run the Yggdrasil handshake on a connected byte stream and track the peer.
     pub async fn adopt_stream<S>(
         &self,
@@ -73,77 +135,39 @@ impl Links {
         // External streams may use an opaque label. Source binding happens before adoption.
         let _ = sintf;
         let pins = stream_pins(&uri)?;
-        self.establish(
-            stream,
-            Peer {
-                uri: &uri,
-                protocol,
-                remote: remote_addr,
-                local: local_addr,
-                link_type,
-                priority,
-                password,
-                outbound,
-                pins: &pins,
-                retry: None,
-            },
-        )
-        .await
+        self.admission()?
+            .establish(
+                stream,
+                Peer {
+                    uri: &uri,
+                    protocol,
+                    remote: remote_addr,
+                    local: local_addr,
+                    link_type,
+                    priority,
+                    password,
+                    outbound,
+                    pins: &pins,
+                    retry: None,
+                },
+            )
+            .await
     }
 
-    pub(super) async fn establish<S>(
+    fn publish<S>(
         &self,
-        mut stream: S,
-        peer: Peer<'_>,
-    ) -> Result<PublicKey, LinkError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        let pending = self.prepare(peer)?;
-        let remote = pending.authenticate(&mut stream).await?;
-        self.publish(pending, remote, stream)
-    }
-
-    pub(super) fn prepare<'a>(&self, peer: Peer<'a>) -> Result<Pending<'a>, LinkError> {
-        let identity = self.identity()?;
-        if self
-            .links
-            .read()
-            .get(peer.uri)
-            .is_some_and(|state| state.conn.is_some())
-        {
-            return Err(LinkError::Protocol("already connected".into()));
-        }
-        Ok(Pending {
-            peer,
-            identity,
-            key: Arc::clone(&self.private_key),
-        })
-    }
-
-    pub(super) fn publish<S>(
-        &self,
-        pending: Pending<'_>,
+        peer: &Peer<'_>,
         metadata: VersionMetadata,
         stream: S,
-    ) -> Result<PublicKey, LinkError>
+    ) -> Result<(PeerPort, String), LinkError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let peer = pending.peer;
         let key = metadata.public_key;
         let priority = peer.priority.max(metadata.priority);
         let ipv6_addr = yggdrasil_address::addr_for_key(&key)
             .map(|a| a.to_string())
             .unwrap_or_default();
-        let server = self.server.read();
-        if !server
-            .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(&s.identity, &pending.identity))
-        {
-            return Err(LinkError::Protocol("not started".into()));
-        }
-
         let allowed = self.allowed_keys.read();
         if !allowed.is_empty() && !allowed.contains(&key) {
             return Err(LinkError::Protocol(format!(
@@ -197,7 +221,7 @@ impl Links {
         let metrics = Arc::new(LinkMetrics::new());
         let handler = PeerHandler::new(
             stream,
-            (*pending.key).clone(),
+            (*self.private_key).clone(),
             key,
             peer_port,
             outgoing_rx,
@@ -238,11 +262,6 @@ impl Links {
             outgoing_tx,
             event_rx,
         });
-        drop(links);
-        drop(allowed);
-        drop(server);
-        info!(peer = %hex::encode(&key.as_bytes()[..8]), addr = %ipv6_addr,
-            source = %peer.local, peer_port, protocol = peer.protocol, outbound = peer.outbound, "Connected");
-        Ok(key)
+        Ok((peer_port, ipv6_addr))
     }
 }

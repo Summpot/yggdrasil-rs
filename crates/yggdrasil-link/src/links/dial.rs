@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use yggdrasil_types::PublicKey;
 
-use super::admission::Peer;
+use super::admission::{Admission, Peer};
 use super::interface::dial_tcp_on;
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
@@ -27,25 +27,27 @@ impl Links {
         priority: u8,
         password: &[u8],
     ) -> Result<PublicKey, LinkError> {
+        let admission = self.admission()?;
         // Discovery can supply scoped IPv6 addresses and binary passwords.
         let (tcp, remote, local) = dial_tcp_on(addr, sintf).await?;
         let stream = wrap_client_tls(tcp, None).await?;
-        self.establish(
-            stream,
-            Peer {
-                uri: &format!("tls://{addr}"),
-                protocol: "tls",
-                remote,
-                local,
-                link_type,
-                priority,
-                password,
-                outbound: true,
-                pins: &[],
-                retry: None,
-            },
-        )
-        .await
+        admission
+            .establish(
+                stream,
+                Peer {
+                    uri: &format!("tls://{addr}"),
+                    protocol: "tls",
+                    remote,
+                    local,
+                    link_type,
+                    priority,
+                    password,
+                    outbound: true,
+                    pins: &[],
+                    retry: None,
+                },
+            )
+            .await
     }
 
     /// Connect to a peer using a URI (e.g. tls://host:port, tcp://host:port).
@@ -59,9 +61,13 @@ impl Links {
     ) -> Result<PublicKey, LinkError> {
         let mut endpoint = PeerUri::parse(uri)?;
         endpoint.apply_defaults(priority, password);
-        self.dial(&endpoint, sintf, link_type, None).await
+        self.admission()?
+            .dial(&endpoint, sintf, link_type, None)
+            .await
     }
+}
 
+impl Admission<'_> {
     pub(super) async fn dial(
         &self,
         endpoint: &PeerUri,
