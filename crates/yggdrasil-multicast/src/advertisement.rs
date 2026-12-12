@@ -3,18 +3,13 @@
 use std::io;
 
 use yggdrasil_types::PublicKey;
-
-/// Protocol version major (must match for peer discovery).
-pub const PROTOCOL_VERSION_MAJOR: u16 = 0;
-
-/// Protocol version minor.
-pub const PROTOCOL_VERSION_MINOR: u16 = 5;
+use yggdrasil_wire::peering::{PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR};
 
 /// Multicast advertisement structure.
 ///
 /// This is sent over UDP multicast to announce a node's presence on the network.
 /// The format matches the Go implementation for wire compatibility.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MulticastAdvertisement {
     /// Protocol major version.
     pub major_version: u16,
@@ -26,6 +21,17 @@ pub struct MulticastAdvertisement {
     pub port: u16,
     /// BLAKE2b hash for password verification.
     pub hash: Vec<u8>,
+}
+
+impl std::fmt::Debug for MulticastAdvertisement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MulticastAdvertisement")
+            .field("major_version", &self.major_version)
+            .field("minor_version", &self.minor_version)
+            .field("public_key", &self.public_key)
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MulticastAdvertisement {

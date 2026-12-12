@@ -9,8 +9,8 @@ use yggdrasil_config::NodeConfig;
 use yggdrasil_session::SessionManager;
 use yggdrasil_types::{PrivateKey, PublicKey};
 
-use crate::nodeinfo::{NodeInfoHub, SessionSendFn};
 use crate::VERSION;
+use crate::nodeinfo::{NodeInfoHub, SessionSendFn};
 
 /// Configuration for the Core.
 #[derive(Debug, Clone)]
@@ -81,9 +81,7 @@ impl Core {
         let address = yggdrasil_address::addr_for_key(&public_key).ok_or_else(|| {
             CoreError::Config("Failed to derive address from public key".to_string())
         })?;
-        let subnet = yggdrasil_address::subnet_for_key(&public_key).ok_or_else(|| {
-            CoreError::Config("Failed to derive subnet from public key".to_string())
-        })?;
+        let subnet = address.subnet();
 
         let sessions = Arc::new(SessionManager::with_group_password(
             private_key.clone(),

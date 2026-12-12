@@ -4,23 +4,21 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
-use blake2::{Blake2b512, Digest};
-use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
-use parking_lot::RwLock;
+use network_interface::{NetworkInterface, NetworkInterfaceConfig};
+use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tracing::{debug, info, trace, warn};
 
 use yggdrasil_types::PublicKey;
+use yggdrasil_wire::peering::{compatible, peering_digest};
 
-use crate::advertisement::{
-    MulticastAdvertisement, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR,
-};
+use crate::advertisement::MulticastAdvertisement;
 use crate::config::MulticastConfig;
 
 /// Trait for creating TLS listeners.
@@ -41,10 +39,6 @@ pub trait ListenerFactory: Send + Sync {
     async fn stop_listener(&self, interface: &str);
 }
 
-/// Default multicast group address for Yggdrasil.
-#[allow(dead_code)]
-pub const DEFAULT_GROUP_ADDR: &str = "[ff02::114]:9001";
-
 /// Errors that can occur during multicast operations.
 #[derive(Debug, thiserror::Error)]
 pub enum MulticastError {
@@ -59,7 +53,7 @@ pub enum MulticastError {
 }
 
 /// Information about a discovered interface.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MulticastInterface {
     /// Interface name.
     pub name: String,
@@ -81,8 +75,22 @@ pub struct MulticastInterface {
     pub hash: Vec<u8>,
 }
 
+impl std::fmt::Debug for MulticastInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MulticastInterface")
+            .field("name", &self.name)
+            .field("index", &self.index)
+            .field("addrs", &self.addrs)
+            .field("beacon", &self.beacon)
+            .field("listen", &self.listen)
+            .field("port", &self.port)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Event emitted when a peer is discovered via multicast.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PeerDiscoveredEvent {
     /// The discovered peer's public key.
     pub public_key: PublicKey,
@@ -96,16 +104,23 @@ pub struct PeerDiscoveredEvent {
     pub password: String,
 }
 
-/// Information about a listener on an interface.
-struct ListenerInfo {
-    /// Last announcement time.
-    last_announce: Instant,
-    /// Announcement interval.
-    interval: Duration,
-    /// The port we're listening on.
-    port: u16,
-    /// The link-local address we're listening on.
-    addr: Ipv6Addr,
+impl std::fmt::Debug for PeerDiscoveredEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerDiscoveredEvent")
+            .field("public_key", &self.public_key)
+            .field("addr", &self.addr)
+            .field("interface", &self.interface)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
+mod announce;
+mod interfaces;
+
+struct Running {
+    receive: AbortHandle,
+    stop_announcing: oneshot::Sender<()>,
 }
 
 /// Multicast peer discovery module.
@@ -114,12 +129,12 @@ pub struct Multicast {
     public_key: PublicKey,
     /// Configuration.
     config: MulticastConfig,
-    /// Running state.
-    running: AtomicBool,
+    /// Published together only after socket setup succeeds.
+    tasks: Mutex<Option<Running>>,
     /// Known interfaces.
     interfaces: RwLock<HashMap<String, MulticastInterface>>,
-    /// Listener info per interface.
-    listeners: RwLock<HashMap<String, ListenerInfo>>,
+    /// Serialize listener ownership across a stop followed immediately by start.
+    announcing: tokio::sync::Mutex<()>,
     /// Channel for discovered peers.
     peer_tx: mpsc::UnboundedSender<PeerDiscoveredEvent>,
     /// Factory for creating TLS listeners.
@@ -138,9 +153,9 @@ impl Multicast {
             Self {
                 public_key,
                 config,
-                running: AtomicBool::new(false),
+                tasks: Mutex::new(None),
                 interfaces: RwLock::new(HashMap::new()),
-                listeners: RwLock::new(HashMap::new()),
+                announcing: tokio::sync::Mutex::new(()),
                 peer_tx,
                 listener_factory: RwLock::new(None),
             },
@@ -155,7 +170,8 @@ impl Multicast {
 
     /// Start the multicast module.
     pub async fn start(self: Arc<Self>) -> Result<(), MulticastError> {
-        if self.running.swap(true, Ordering::SeqCst) {
+        let mut tasks = self.tasks.lock();
+        if tasks.is_some() {
             return Err(MulticastError::AlreadyStarted);
         }
 
@@ -163,7 +179,6 @@ impl Multicast {
         let any_enabled = self.config.interfaces.iter().any(|i| i.beacon || i.listen);
 
         if !any_enabled {
-            self.running.store(false, Ordering::SeqCst);
             info!("No multicast interfaces enabled, not starting multicast module");
             return Ok(());
         }
@@ -181,32 +196,32 @@ impl Multicast {
         let socket = self.create_socket(group_addr.port())?;
         let socket = Arc::new(UdpSocket::from_std(socket.into())?);
 
-        // Start the listener task
-        let self_clone = self.clone();
-        let socket_clone = socket.clone();
-        let group_addr_clone = group_addr;
-        tokio::spawn(async move {
-            self_clone.listen_loop(socket_clone, group_addr_clone).await;
+        // Publish an initial snapshot before the admin and announcement
+        // readers run. Only the receive loop refreshes it afterwards.
+        self.update_interfaces();
+        let listen = tokio::spawn(self.clone().listen_loop(socket.clone(), group_addr));
+        let (stop_announcing, stop) = oneshot::channel();
+        tokio::spawn(self.clone().announce_loop(socket, group_addr, stop));
+        *tasks = Some(Running {
+            receive: listen.abort_handle(),
+            stop_announcing,
         });
-
-        // Start the announcement task
-        let self_clone = self.clone();
-        tokio::spawn(async move {
-            self_clone.announce_loop(socket, group_addr).await;
-        });
-
         Ok(())
     }
 
-    /// Stop the multicast module.
+    /// Stop receiving and signal the announcer to close its listeners.
+    /// Cleanup is asynchronous and precedes the next run's first bind.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        info!("Stopped multicast module");
+        if let Some(tasks) = self.tasks.lock().take() {
+            tasks.receive.abort();
+            let _ = tasks.stop_announcing.send(());
+            info!("Stopped multicast module");
+        }
     }
 
     /// Check if the module is running.
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
+        self.tasks.lock().is_some()
     }
 
     /// Get the current interfaces.
@@ -221,20 +236,10 @@ impl Multicast {
         // Set socket options
         socket.set_reuse_address(true)?;
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            // On Unix, we use SO_REUSEADDR
-            use socket2::SockAddr;
             let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
-            socket.bind(&SockAddr::from(addr))?;
-        }
-
-        #[cfg(windows)]
-        {
-            // On Windows, set SO_REUSEADDR before binding
-            use socket2::SockAddr;
-            let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
-            socket.bind(&SockAddr::from(addr))?;
+            socket.bind(&addr.into())?;
         }
 
         socket.set_nonblocking(true)?;
@@ -256,68 +261,11 @@ impl Multicast {
         };
 
         for iface in interfaces {
-            // Skip loopback interfaces
-            if iface.name.starts_with("lo") {
-                continue;
-            }
-
-            // Check if any config matches this interface
-            for cfg in &self.config.interfaces {
-                if !cfg.beacon && !cfg.listen {
-                    continue;
-                }
-
-                if !cfg.regex.is_match(&iface.name) {
-                    continue;
-                }
-
-                // Get link-local IPv6 addresses
-                let mut link_local_addrs = Vec::new();
-                for addr in &iface.addr {
-                    if let Addr::V6(v6_addr) = addr {
-                        let ip = v6_addr.ip;
-                        // Check if it's link-local (fe80::/10)
-                        let octets = ip.octets();
-                        if octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80 {
-                            link_local_addrs.push(ip);
-                        }
-                    }
-                }
-
-                if link_local_addrs.is_empty() {
-                    continue;
-                }
-
-                // Compute BLAKE2b hash for password verification
-                let hash = {
-                    let mut hasher = Blake2b512::new();
-                    hasher.update(cfg.password.as_bytes());
-                    hasher.update(self.public_key.as_bytes());
-                    hasher.finalize().to_vec()
-                };
-
-                let info = MulticastInterface {
-                    name: iface.name.clone(),
-                    index: iface.index,
-                    addrs: link_local_addrs,
-                    beacon: cfg.beacon,
-                    listen: cfg.listen,
-                    port: cfg.port,
-                    priority: cfg.priority,
-                    password: cfg.password.as_bytes().to_vec(),
-                    hash,
-                };
-
-                debug!(
-                    "Discovered multicast interface: {} ({} addresses)",
-                    iface.name,
-                    info.addrs.len()
-                );
-                new_interfaces.insert(iface.name.clone(), info);
-                break; // Only use first matching config
+            if let Some(info) = MulticastInterface::select(iface, &self.config, &self.public_key) {
+                debug!(name = %info.name, count = info.addrs.len(), "Discovered multicast interface");
+                new_interfaces.insert(info.name.clone(), info);
             }
         }
-
         *self.interfaces.write() = new_interfaces;
     }
 
@@ -325,10 +273,7 @@ impl Multicast {
     async fn listen_loop(self: Arc<Self>, socket: Arc<UdpSocket>, group_addr: SocketAddrV6) {
         let mut buf = [0u8; 2048];
 
-        while self.is_running() {
-            // Update interfaces periodically
-            self.update_interfaces();
-
+        loop {
             // Join multicast groups on all interfaces that have listen enabled
             for (name, info) in self.interfaces.read().iter() {
                 if info.listen {
@@ -346,7 +291,7 @@ impl Multicast {
 
             match recv_result {
                 Ok(Ok((n, from))) => {
-                    self.handle_beacon(&buf[..n], from).await;
+                    self.handle_beacon(&buf[..n], from);
                 }
                 Ok(Err(e)) => {
                     trace!("Receive error: {}", e);
@@ -355,11 +300,12 @@ impl Multicast {
                     // Timeout, continue
                 }
             }
+            self.update_interfaces();
         }
     }
 
     /// Handle a received multicast beacon.
-    async fn handle_beacon(&self, data: &[u8], from: SocketAddr) {
+    fn handle_beacon(&self, data: &[u8], from: SocketAddr) {
         let adv = match MulticastAdvertisement::from_bytes(data) {
             Ok(adv) => adv,
             Err(e) => {
@@ -368,18 +314,11 @@ impl Multicast {
             }
         };
 
-        // Check protocol version
-        if adv.major_version != PROTOCOL_VERSION_MAJOR {
+        if !compatible(adv.major_version, adv.minor_version) {
             trace!(
-                "Protocol version mismatch: {} != {}",
-                adv.major_version, PROTOCOL_VERSION_MAJOR
-            );
-            return;
-        }
-        if adv.minor_version != PROTOCOL_VERSION_MINOR {
-            trace!(
-                "Protocol minor version mismatch: {} != {}",
-                adv.minor_version, PROTOCOL_VERSION_MINOR
+                major = adv.major_version,
+                minor = adv.minor_version,
+                "Protocol version mismatch"
             );
             return;
         }
@@ -412,13 +351,7 @@ impl Multicast {
         };
 
         // Verify the password hash
-        let expected_hash = {
-            let mut hasher = Blake2b512::new();
-            hasher.update(&interface.password);
-            hasher.update(&adv.public_key);
-            hasher.finalize().to_vec()
-        };
-
+        let expected_hash = peering_digest(&interface.password, &adv.public_key);
         if adv.hash != expected_hash {
             trace!("Password hash mismatch for peer");
             return;
@@ -455,166 +388,6 @@ impl Multicast {
             trace!("Failed to send peer discovered event: {}", e);
         }
     }
-
-    /// Announce our presence via multicast beacons.
-    async fn announce_loop(self: Arc<Self>, socket: Arc<UdpSocket>, group_addr: SocketAddrV6) {
-        use rand::Rng;
-
-        while self.is_running() {
-            self.update_interfaces();
-
-            // First, clean up listeners for interfaces that are no longer valid
-            {
-                let interfaces = self.interfaces.read();
-                let mut listeners = self.listeners.write();
-                let factory = self.listener_factory.read().clone();
-
-                // Remove listeners for interfaces that are no longer available or have changed addresses
-                let to_remove: Vec<String> = listeners
-                    .iter()
-                    .filter(|(name, info)| {
-                        match interfaces.get(*name) {
-                            None => true, // Interface gone
-                            Some(iface) => {
-                                // Check if the listener address is still valid
-                                !iface.addrs.contains(&info.addr)
-                            }
-                        }
-                    })
-                    .map(|(name, _)| name.clone())
-                    .collect();
-
-                for name in to_remove {
-                    debug!(
-                        "Stopping multicast listener on {} (interface changed)",
-                        name
-                    );
-                    listeners.remove(&name);
-                    // Stop the listener in the factory
-                    if let Some(ref factory) = factory {
-                        let factory = factory.clone();
-                        let name = name.clone();
-                        tokio::spawn(async move {
-                            factory.stop_listener(&name).await;
-                        });
-                    }
-                }
-            }
-
-            // Collect interfaces that need listeners created or beacons sent
-            let work_items: Vec<_> = {
-                let interfaces = self.interfaces.read();
-                let listeners = self.listeners.read();
-
-                interfaces
-                    .iter()
-                    .filter(|(_, info)| info.beacon)
-                    .filter_map(|(name, info)| {
-                        // Get the first link-local address
-                        let addr = info.addrs.first()?;
-
-                        // Check if we already have a listener
-                        let listener_info = listeners.get(name);
-
-                        Some((
-                            name.clone(),
-                            *addr,
-                            info.index,
-                            info.port,
-                            info.priority,
-                            info.password.clone(),
-                            info.hash.clone(),
-                            listener_info.map(|l| (l.port, l.last_announce, l.interval)),
-                        ))
-                    })
-                    .collect()
-            };
-
-            // Process each interface
-            for (name, addr, index, config_port, priority, password, hash, listener_state) in
-                work_items
-            {
-                let port = match listener_state {
-                    Some((port, last_announce, interval)) => {
-                        // Already have a listener, check if we should announce
-                        if last_announce.elapsed() < interval {
-                            continue;
-                        }
-                        port
-                    }
-                    None => {
-                        // Need to create a listener
-                        let factory = self.listener_factory.read().clone();
-                        if factory.is_none() {
-                            trace!(
-                                "No listener factory set, skipping {} (cannot create listener)",
-                                name
-                            );
-                            continue;
-                        }
-                        let factory = factory.unwrap();
-
-                        let listen_addr = SocketAddrV6::new(addr, config_port, 0, index);
-                        match factory
-                            .listen(listen_addr, &name, &password, priority)
-                            .await
-                        {
-                            Ok(actual_port) => {
-                                debug!(
-                                    "Started TLS listener on {} at [{:#}]:{}",
-                                    name, addr, actual_port
-                                );
-                                // Store the listener info
-                                let mut listeners = self.listeners.write();
-                                listeners.insert(
-                                    name.clone(),
-                                    ListenerInfo {
-                                        last_announce: Instant::now() - Duration::from_secs(10),
-                                        interval: Duration::from_secs(1),
-                                        port: actual_port,
-                                        addr,
-                                    },
-                                );
-                                actual_port
-                            }
-                            Err(e) => {
-                                warn!("Failed to start TLS listener on {}: {}", name, e);
-                                continue;
-                            }
-                        }
-                    }
-                };
-
-                // Create and send the advertisement
-                let adv = MulticastAdvertisement::new(&self.public_key, port, hash.clone());
-
-                let bytes = adv.to_bytes();
-                let dest = SocketAddrV6::new(*group_addr.ip(), group_addr.port(), 0, index);
-
-                if let Err(e) = socket.send_to(&bytes, SocketAddr::V6(dest)).await {
-                    trace!("Failed to send multicast beacon on {}: {}", name, e);
-                } else {
-                    trace!(
-                        "Sent multicast beacon on {} via {} port {}",
-                        name, addr, port
-                    );
-                }
-
-                // Update timing
-                let mut listeners = self.listeners.write();
-                if let Some(info) = listeners.get_mut(&name) {
-                    info.last_announce = Instant::now();
-                    if info.interval < Duration::from_secs(15) {
-                        info.interval += Duration::from_secs(1);
-                    }
-                }
-            }
-
-            // Randomized delay between announcements
-            let delay = Duration::from_millis(1000 + rand::rng().random_range(0..1048));
-            tokio::time::sleep(delay).await;
-        }
-    }
 }
 
 impl Drop for Multicast {
@@ -632,5 +405,105 @@ mod tests {
         let config = MulticastConfig::default();
         assert!(!config.interfaces.is_empty());
         assert_eq!(config.group_addr, "[ff02::114]:9001");
+    }
+
+    #[test]
+    fn only_matching_version_scope_and_password_emit_discovery_events() {
+        let (mc, mut events) = Multicast::new(PublicKey::default(), MulticastConfig::default());
+        mc.interfaces.write().insert(
+            "test0".into(),
+            MulticastInterface {
+                name: "test0".into(),
+                index: 7,
+                addrs: vec![],
+                beacon: false,
+                listen: true,
+                port: 0,
+                priority: 3,
+                password: b"test".to_vec(),
+                hash: vec![],
+            },
+        );
+        let peer = PublicKey::from_bytes(
+            &hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap(),
+        )
+        .unwrap();
+        let hash = hex::decode(concat!(
+            "6e15700cdecca5b9288a158a5d19edd3ef21c38d5d6f59851f687ebe4731a314",
+            "f1b6fd8bf25fdca62f1ff2309f57cde19622734a974c176a14c45f4a350b3178",
+        ))
+        .unwrap();
+        let adv = MulticastAdvertisement::new(&peer, 8888, hash);
+        let bytes = adv.to_bytes();
+        assert_eq!(&bytes[..4], &[0, 0, 0, 5]);
+
+        let send = |data: &[u8], scope| {
+            let addr = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9001, 0, scope);
+            mc.handle_beacon(data, addr.into());
+        };
+        send(&bytes, 8);
+        send(&bytes[..bytes.len() - 1], 7);
+        for byte in [1, 3, 42] {
+            let mut wrong = bytes.clone();
+            wrong[byte] ^= 1;
+            send(&wrong, 7);
+        }
+        assert!(events.try_recv().is_err());
+        send(&bytes, 7);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.public_key, peer);
+        assert_eq!(
+            event.addr,
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8888, 0, 7).into()
+        );
+        assert_eq!(event.priority, 3);
+        assert_eq!(event.password, "test");
+    }
+
+    #[tokio::test]
+    async fn failed_start_is_retryable_and_disabled_config_remains_stopped() {
+        let config = MulticastConfig {
+            group_addr: "invalid".into(),
+            ..Default::default()
+        };
+        let (mc, _) = Multicast::new(PublicKey::default(), config);
+        let mc = Arc::new(mc);
+        for _ in 0..2 {
+            assert!(matches!(
+                mc.clone().start().await,
+                Err(MulticastError::AddressResolve(_))
+            ));
+            assert!(!mc.is_running());
+        }
+        let (disabled, _) = Multicast::new(PublicKey::default(), MulticastConfig::new(Vec::new()));
+        let disabled = Arc::new(disabled);
+        disabled.clone().start().await.unwrap();
+        assert!(!disabled.is_running());
+    }
+
+    #[tokio::test]
+    async fn rapid_restart_does_not_leave_old_tasks_running() {
+        // A never-matching interface and ephemeral port keep the test local.
+        let config = MulticastConfig {
+            interfaces: vec![crate::MulticastInterfaceConfig::new("a^", false, true).unwrap()],
+            group_addr: "[ff02::114]:0".into(),
+        };
+        let (mc, _) = Multicast::new(PublicKey::default(), config);
+        let mc = Arc::new(mc);
+        for _ in 0..3 {
+            mc.clone().start().await.unwrap();
+            assert!(mc.is_running());
+            assert!(matches!(
+                mc.clone().start().await,
+                Err(MulticastError::AlreadyStarted)
+            ));
+            tokio::task::yield_now().await;
+            mc.stop();
+            mc.stop();
+            assert!(!mc.is_running());
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&mc), 1);
     }
 }

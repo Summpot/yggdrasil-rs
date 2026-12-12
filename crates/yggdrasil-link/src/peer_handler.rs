@@ -11,30 +11,25 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::mpsc;
-use tokio::time::{Instant, interval};
-use tracing::{debug, trace, warn};
-use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
+use tokio::time::interval;
+use tracing::{debug, trace};
+use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, WireError};
 use yggdrasil_wire::{
-    FramedPacket, PathBroken, PathLookup, PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes,
-    Traffic, WireDecode, WireEncode, WirePacketType, flush_writer, read_frame,
-    write_frame_with_payload,
+    PathBroken, PathLookup, PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes, Traffic,
+    WirePacket, WirePacketType, flush_writer, read_frame, write_frame_with_payload,
 };
 
 use crate::LinkError;
-use crate::links::LinkMetrics;
+use crate::metrics::LinkMetrics;
+
+mod protocol;
+use protocol::PeerProtocol;
 
 /// Peer connection state.
 pub struct PeerHandler<S> {
     /// The underlying TLS stream.
     stream: S,
-    /// Our private key.
-    private_key: PrivateKey,
-    /// Our public key.
-    public_key: PublicKey,
-    /// Remote peer's public key.
-    remote_key: PublicKey,
-    /// Assigned peer port for this connection.
-    peer_port: PeerPort,
+    protocol: PeerProtocol,
     /// Channel to send outgoing packets.
     outgoing_rx: mpsc::Receiver<OutgoingPacket>,
     /// Channel to receive events.
@@ -52,6 +47,19 @@ pub struct OutgoingPacket {
     pub packet_type: WirePacketType,
     /// The encoded payload.
     pub payload: Vec<u8>,
+}
+
+impl OutgoingPacket {
+    /// Encode the message with its declared frame tag. The public fields
+    /// also support already encoded payloads such as bloom filter updates.
+    pub fn encode<T: WirePacket>(message: &T) -> Result<Self, WireError> {
+        let mut payload = Vec::with_capacity(message.wire_size());
+        message.wire_encode(&mut payload)?;
+        Ok(Self {
+            packet_type: T::TYPE,
+            payload,
+        })
+    }
 }
 
 /// Event from a peer connection.
@@ -114,13 +122,9 @@ where
         outgoing_rx: mpsc::Receiver<OutgoingPacket>,
         event_tx: mpsc::UnboundedSender<PeerEvent>,
     ) -> Self {
-        let public_key = private_key.public_key();
         Self {
             stream,
-            private_key,
-            public_key,
-            remote_key,
-            peer_port,
+            protocol: PeerProtocol::new(private_key, remote_key, peer_port),
             outgoing_rx,
             event_tx,
             keep_alive_interval: Duration::from_secs(2),
@@ -140,356 +144,70 @@ where
         let mut reader = BufReader::new(reader);
         let mut writer = BufWriter::new(writer);
 
-        let remote_key = self.remote_key.clone();
-        let event_tx = self.event_tx.clone();
+        let mut protocol = self.protocol;
         let mut outgoing_rx = self.outgoing_rx;
-        let private_key = self.private_key;
-        let public_key = self.public_key;
-        let peer_port = self.peer_port;
-
-        // Timestamp for RTT calculation
-        let mut last_sig_req_time: Option<Instant> = None;
 
         // Keep-alive timer
         let mut keep_alive = interval(self.keep_alive_interval);
         keep_alive.reset(); // Reset to avoid immediate tick
 
-        loop {
-            tokio::select! {
-                // Read incoming packets
-                result = read_frame(&mut reader) => {
-                    match result {
-                        Ok(packet) => {
-                            trace!(
-                                packet_type = ?packet.packet_type,
-                                payload_len = packet.payload.len(),
-                                "Received packet from peer"
-                            );
-
-                            if let Some(metrics) = &self.metrics {
-                                metrics.rx.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-                            }
-
-                            if let Err(e) = handle_packet(
-                                &packet,
-                                &remote_key,
-                                &private_key,
-                                &public_key,
-                                peer_port,
-                                &event_tx,
-                                &mut writer,
-                                &mut last_sig_req_time,
-                            ).await {
-                                debug!(error = %e, "Failed to handle packet");
-                            }
-                        }
-                        Err(e) => {
-                            debug!(error = ?e, "Failed to read frame, connection closing");
-                            let _ = event_tx.send(PeerEvent::Disconnected {
-                                key: remote_key,
-                                peer_port,
-                                error: Some(format!("{:?}", e)),
-                            });
-                            break;
-                        }
+        let error = 'connection: loop {
+            // A partially consumed varint or frame body belongs to this read.
+            // Sending a packet or a keepalive must not discard its progress.
+            let frame = read_frame(&mut reader);
+            tokio::pin!(frame);
+            let packet = loop {
+                let outgoing = tokio::select! {
+                    incoming = &mut frame => match incoming {
+                        Ok(packet) => break packet,
+                        Err(e) => break 'connection format!("{e:?}"),
+                    },
+                    Some(outgoing) = outgoing_rx.recv() => outgoing,
+                    _ = keep_alive.tick() => {
+                        trace!("Sending keep-alive");
+                        OutgoingPacket { packet_type: WirePacketType::KeepAlive, payload: Vec::new() }
                     }
+                };
+                if let Some(metrics) = &self.metrics {
+                    metrics
+                        .tx
+                        .fetch_add(outgoing.payload.len() as u64, Ordering::Relaxed);
                 }
-
-                // Send outgoing packets
-                Some(packet) = outgoing_rx.recv() => {
-                    debug!(
-                        remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                        packet_type = ?packet.packet_type,
-                        payload_len = packet.payload.len(),
-                        "Received outgoing packet from channel, writing to peer"
-                    );
-
-                    if let Some(metrics) = &self.metrics {
-                        metrics.tx.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-                    }
-
-                    if packet.packet_type == WirePacketType::ProtoSigReq {
-                        last_sig_req_time = Some(Instant::now());
-                    }
-
-                    if let Err(e) = write_frame_with_payload(&mut writer, packet.packet_type, &packet.payload).await {
-                        debug!(
-                            remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                            error = ?e,
-                            packet_type = ?packet.packet_type,
-                            "Failed to write frame"
-                        );
-                        let _ = event_tx.send(PeerEvent::Disconnected {
-                            key: remote_key,
-                            peer_port,
-                            error: Some(format!("{:?}", e)),
-                        });
-                        break;
-                    }
-                    
-                    if let Err(e) = flush_writer(&mut writer).await {
-                        debug!(
-                            remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                            error = ?e,
-                            packet_type = ?packet.packet_type,
-                            "Failed to flush writer - disconnecting peer"
-                        );
-                        let _ = event_tx.send(PeerEvent::Disconnected {
-                            key: remote_key,
-                                peer_port,
-                            error: Some(format!("flush error: {:?}", e)),
-                        });
-                        break;
-                    }
-                    
-                    debug!(
-                        remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                        packet_type = ?packet.packet_type,
-                        "Packet written and flushed successfully"
-                    );
+                protocol.sending(outgoing.packet_type);
+                if let Err(e) =
+                    write_frame_with_payload(&mut writer, outgoing.packet_type, &outgoing.payload)
+                        .await
+                {
+                    break 'connection format!("{e:?}");
                 }
-
-                // Send keep-alive periodically
-                _ = keep_alive.tick() => {
-                    trace!("Sending keep-alive");
-                    if let Err(e) = write_frame_with_payload(&mut writer, WirePacketType::KeepAlive, &[]).await {
-                        debug!(error = ?e, "Failed to send keep-alive");
-                        break;
-                    }
-                    if let Err(e) = flush_writer(&mut writer).await {
-                        debug!(error = ?e, "Failed to flush writer");
-                    }
+                if let Err(e) = flush_writer(&mut writer).await {
+                    break 'connection format!("flush error: {e:?}");
                 }
+            };
+            trace!(packet_type = ?packet.packet_type, payload_len = packet.payload.len(), "Received packet from peer");
+            if let Some(metrics) = &self.metrics {
+                metrics
+                    .rx
+                    .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
             }
-        }
+            match protocol.receive(packet, &mut writer).await {
+                Ok(Some(event)) => {
+                    // The remote signature contains its own port. The local
+                    // metric belongs to this stream even if that port differs.
+                    if let (Some(metrics), PeerEvent::SigResponse { rtt, .. }) =
+                        (&self.metrics, &event)
+                    {
+                        metrics.record_rtt(*rtt);
+                    }
+                    let _ = self.event_tx.send(event);
+                }
+                Ok(None) => {}
+                Err(e) => debug!(error = %e, "Failed to handle packet"),
+            }
+        };
 
+        debug!(%error, "Peer connection closing");
+        let _ = self.event_tx.send(protocol.disconnected(error));
         Ok(())
     }
-}
-
-/// Handle a received packet.
-async fn handle_packet<W: AsyncWrite + Unpin>(
-    packet: &FramedPacket,
-    remote_key: &PublicKey,
-    private_key: &PrivateKey,
-    public_key: &PublicKey,
-    peer_port: PeerPort,
-    event_tx: &mpsc::UnboundedSender<PeerEvent>,
-    writer: &mut W,
-    last_sig_req_time: &mut Option<Instant>,
-) -> Result<(), LinkError> {
-    match packet.packet_type {
-        WirePacketType::Dummy => {
-            // Ignore dummy packets
-        }
-
-        WirePacketType::KeepAlive => {
-            trace!("Received keep-alive");
-        }
-
-        WirePacketType::ProtoSigReq => {
-            // Decode the signature request
-            let mut data = packet.payload.as_slice();
-            let req = RouterSigReq::wire_decode(&mut data).map_err(|e| {
-                LinkError::Protocol(format!("Failed to decode sig request: {:?}", e))
-            })?;
-
-            trace!(
-                seq = req.seq,
-                nonce = req.nonce,
-                "Received signature request"
-            );
-
-            // Create a signature response
-            let mut res = RouterSigRes {
-                req: req.clone(),
-                port: peer_port,
-                psig: yggdrasil_types::Signature::default(),
-            };
-
-            // Sign the response
-            let msg = res.bytes_for_sig(remote_key, public_key);
-            res.psig = private_key.sign(&msg);
-
-            // Encode and send the response
-            let mut payload = Vec::new();
-            res.wire_encode(&mut payload).map_err(|e| {
-                LinkError::Protocol(format!("Failed to encode sig response: {:?}", e))
-            })?;
-
-            trace!(port = peer_port, "Sending signature response");
-            write_frame_with_payload(writer, WirePacketType::ProtoSigRes, &payload)
-                .await
-                .map_err(|e| {
-                    LinkError::Protocol(format!("Failed to send sig response: {:?}", e))
-                })?;
-            flush_writer(writer)
-                .await
-                .map_err(|e| LinkError::Protocol(format!("Failed to flush: {:?}", e)))?;
-
-            // Send event
-            let _ = event_tx.send(PeerEvent::SigRequest {
-                from: *remote_key,
-                req,
-            });
-        }
-
-        WirePacketType::ProtoSigRes => {
-            // Decode the signature response
-            let mut data = packet.payload.as_slice();
-            let res = RouterSigRes::wire_decode(&mut data).map_err(|e| {
-                LinkError::Protocol(format!("Failed to decode sig response: {:?}", e))
-            })?;
-
-            trace!(
-                seq = res.req.seq,
-                port = res.port,
-                "Received signature response"
-            );
-
-            // Calculate RTT
-            let rtt = last_sig_req_time
-                .take()
-                .map(|t| t.elapsed())
-                .unwrap_or(Duration::ZERO);
-
-            // Send event
-            let _ = event_tx.send(PeerEvent::SigResponse {
-                from: *remote_key,
-                res,
-                rtt,
-            });
-        }
-
-        WirePacketType::ProtoAnnounce => {
-            // Decode the router announcement
-            let mut data = packet.payload.as_slice();
-            let announce = RouterAnnounce::wire_decode(&mut data)
-                .map_err(|e| LinkError::Protocol(format!("Failed to decode announce: {:?}", e)))?;
-
-            trace!(
-                key = %hex::encode(&announce.key.as_bytes()[..8]),
-                parent = %hex::encode(&announce.parent.as_bytes()[..8]),
-                "Received router announcement"
-            );
-
-            // Verify the announcement
-            if !announce.check() {
-                warn!("Invalid router announcement, ignoring");
-                return Ok(());
-            }
-
-            // Send event
-            let _ = event_tx.send(PeerEvent::Announce {
-                from: *remote_key,
-                announce,
-            });
-        }
-
-        WirePacketType::ProtoBloomFilter => {
-            // Bloom filter updates - forward to router
-            trace!(
-                "Received bloom filter update, payload_len={}",
-                packet.payload.len()
-            );
-
-            // Forward the raw data to the router for processing
-            let _ = event_tx.send(PeerEvent::BloomFilter {
-                from: *remote_key,
-                data: packet.payload.clone(),
-            });
-        }
-
-        WirePacketType::ProtoPathLookup => {
-            // Decode the path lookup
-            let mut data = packet.payload.as_slice();
-            let lookup = PathLookup::wire_decode(&mut data).map_err(|e| {
-                LinkError::Protocol(format!("Failed to decode path lookup: {:?}", e))
-            })?;
-
-            trace!(
-                source = %hex::encode(&lookup.source.as_bytes()[..8]),
-                dest = %hex::encode(&lookup.dest.as_bytes()[..8]),
-                from_len = lookup.from.len(),
-                "Received path lookup"
-            );
-
-            // Forward to router for processing
-            let _ = event_tx.send(PeerEvent::PathLookup {
-                from: *remote_key,
-                lookup,
-            });
-        }
-
-        WirePacketType::ProtoPathNotify => {
-            // Decode the path notification
-            let mut data = packet.payload.as_slice();
-            let notify = PathNotify::wire_decode(&mut data).map_err(|e| {
-                LinkError::Protocol(format!("Failed to decode path notify: {:?}", e))
-            })?;
-
-            trace!(
-                source = %hex::encode(&notify.source.as_bytes()[..8]),
-                dest = %hex::encode(&notify.dest.as_bytes()[..8]),
-                path_len = notify.path.len(),
-                "Received path notify"
-            );
-
-            // Verify the notification
-            if !notify.check() {
-                warn!("Invalid path notify signature, ignoring");
-                return Ok(());
-            }
-
-            // Forward to router for processing
-            let _ = event_tx.send(PeerEvent::PathNotify {
-                from: *remote_key,
-                notify,
-            });
-        }
-
-        WirePacketType::ProtoPathBroken => {
-            // Decode the path broken notification
-            let mut data = packet.payload.as_slice();
-            let broken = PathBroken::wire_decode(&mut data).map_err(|e| {
-                LinkError::Protocol(format!("Failed to decode path broken: {:?}", e))
-            })?;
-
-            trace!(
-                source = %hex::encode(&broken.source.as_bytes()[..8]),
-                dest = %hex::encode(&broken.dest.as_bytes()[..8]),
-                path_len = broken.path.len(),
-                "Received path broken"
-            );
-
-            // Forward to router for processing
-            let _ = event_tx.send(PeerEvent::PathBroken {
-                from: *remote_key,
-                broken,
-            });
-        }
-
-        WirePacketType::Traffic => {
-            // Decode traffic packet
-            let mut data = packet.payload.as_slice();
-            let traffic = Traffic::wire_decode(&mut data)
-                .map_err(|e| LinkError::Protocol(format!("Failed to decode traffic: {:?}", e)))?;
-
-            debug!(
-                remote = %hex::encode(remote_key.as_bytes()[..8].as_ref()),
-                source = %hex::encode(&traffic.source.as_bytes()[..8]),
-                dest = %hex::encode(&traffic.dest.as_bytes()[..8]),
-                payload_len = traffic.payload.len(),
-                "Received traffic packet from peer"
-            );
-
-            // Send event
-            let _ = event_tx.send(PeerEvent::Traffic {
-                from: *remote_key,
-                traffic,
-            });
-        }
-    }
-
-    Ok(())
 }

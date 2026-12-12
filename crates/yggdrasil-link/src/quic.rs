@@ -1,5 +1,6 @@
 //! QUIC link implementation using quinn.
 
+use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,16 +11,36 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::sync::Mutex;
 use yggdrasil_types::PublicKey;
 
+use crate::framed::{FrameReader, frame_len};
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
+
+pub(crate) async fn open_stream(
+    connection: &Connection,
+) -> Result<(SendStream, RecvStream), LinkError> {
+    connection
+        .open_bi()
+        .await
+        .map_err(|e| LinkError::Protocol(format!("failed to open QUIC stream: {e}")))
+}
+
+/// Bound the time to accept a stream on both the adapter and manager paths.
+pub(crate) async fn accept_stream(
+    connection: &Connection,
+) -> Result<(SendStream, RecvStream), LinkError> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), connection.accept_bi())
+        .await
+        .map_err(|_| LinkError::Timeout)?
+        .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {e}")))
+}
 
 /// A QUIC link.
 pub struct QuicLink {
     info: LinkInfo,
     connection: Connection,
     send_stream: Mutex<SendStream>,
-    recv_stream: Mutex<RecvStream>,
+    recv_stream: Mutex<FrameReader<RecvStream>>,
     connected: AtomicBool,
-    config: LinkConfig,
+    limit: usize,
 }
 
 impl QuicLink {
@@ -30,17 +51,32 @@ impl QuicLink {
         outbound: bool,
         config: LinkConfig,
     ) -> Result<Self, LinkError> {
+        Self::establish(connection, remote_key, outbound, config, open_stream).await
+    }
+
+    /// Accept an incoming QUIC connection and create a link.
+    pub async fn accept(
+        connection: Connection,
+        remote_key: PublicKey,
+        config: LinkConfig,
+    ) -> Result<Self, LinkError> {
+        Self::establish(connection, remote_key, false, config, accept_stream).await
+    }
+
+    async fn establish(
+        connection: Connection,
+        remote_key: PublicKey,
+        outbound: bool,
+        config: LinkConfig,
+        stream: impl AsyncFnOnce(&Connection) -> Result<(SendStream, RecvStream), LinkError>,
+    ) -> Result<Self, LinkError> {
         let remote_addr = connection.remote_address();
         let local_addr = connection
             .local_ip()
             .map(|ip| SocketAddr::new(ip, 0))
             .unwrap_or_else(|| SocketAddr::new([0, 0, 0, 0].into(), 0));
 
-        // Open a bidirectional stream for communication
-        let (send_stream, recv_stream) = connection
-            .open_bi()
-            .await
-            .map_err(|e| LinkError::Protocol(format!("failed to open QUIC stream: {}", e)))?;
+        let (send_stream, recv_stream) = stream(&connection).await?;
 
         Ok(Self {
             info: LinkInfo {
@@ -53,48 +89,9 @@ impl QuicLink {
             },
             connection,
             send_stream: Mutex::new(send_stream),
-            recv_stream: Mutex::new(recv_stream),
+            recv_stream: Mutex::new(FrameReader::new(recv_stream)),
             connected: AtomicBool::new(true),
-            config,
-        })
-    }
-
-    /// Accept an incoming QUIC connection and create a link.
-    pub async fn accept(
-        connection: Connection,
-        remote_key: PublicKey,
-        config: LinkConfig,
-    ) -> Result<Self, LinkError> {
-        let remote_addr = connection.remote_address();
-        let local_addr = connection
-            .local_ip()
-            .map(|ip| SocketAddr::new(ip, 0))
-            .unwrap_or_else(|| SocketAddr::new([0, 0, 0, 0].into(), 0));
-
-        // Accept an incoming bidirectional stream. Close connections that do
-        // not open a stream within 5 seconds so the listener is not blocked.
-        let (send_stream, recv_stream) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            connection.accept_bi(),
-        )
-        .await
-        .map_err(|_| LinkError::Timeout)?
-        .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {}", e)))?;
-
-        Ok(Self {
-            info: LinkInfo {
-                remote_key,
-                remote_addr,
-                local_addr,
-                link_type: "quic".to_string(),
-                outbound: false,
-                established: Instant::now(),
-            },
-            connection,
-            send_stream: Mutex::new(send_stream),
-            recv_stream: Mutex::new(recv_stream),
-            connected: AtomicBool::new(true),
-            config,
+            limit: config.max_message_size,
         })
     }
 
@@ -115,25 +112,18 @@ impl Link for QuicLink {
             return Err(LinkError::Closed);
         }
 
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
+        let len = frame_len(data.len(), self.limit)?;
         let mut stream = self.send_stream.lock().await;
 
         // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
         stream
             .write_all(&len.to_be_bytes())
             .await
-            .map_err(|e| LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+            .map_err(|e| LinkError::Io(io::Error::other(e)))?;
         stream
             .write_all(data)
             .await
-            .map_err(|e| LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+            .map_err(|e| LinkError::Io(io::Error::other(e)))?;
 
         Ok(())
     }
@@ -143,35 +133,20 @@ impl Link for QuicLink {
             return Err(LinkError::Closed);
         }
 
-        let mut stream = self.recv_stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await.map_err(|e| match e {
-            quinn::ReadExactError::FinishedEarly(_) => LinkError::Closed,
-            quinn::ReadExactError::ReadError(e) => {
-                LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
-            }
-        })?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await.map_err(|e| match e {
-            quinn::ReadExactError::FinishedEarly(_) => LinkError::Closed,
-            quinn::ReadExactError::ReadError(e) => {
-                LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
-            }
-        })?;
-
-        Ok(buf)
+        self.recv_stream
+            .lock()
+            .await
+            .recv(self.limit)
+            .await
+            // Preserve the standalone QUIC adapter's original error contract.
+            .map_err(|error| match error {
+                LinkError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => LinkError::Closed,
+                LinkError::Io(e) => LinkError::Io(match e.downcast::<quinn::ReadError>() {
+                    Ok(e) => io::Error::other(e),
+                    Err(e) => e,
+                }),
+                other => other,
+            })
     }
 
     async fn close(&self) -> Result<(), LinkError> {
@@ -218,14 +193,25 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
 
 /// Create a QUIC endpoint for client connections.
 pub fn create_client_endpoint(bind_addr: SocketAddr) -> Result<Endpoint, LinkError> {
-    let mut endpoint = Endpoint::client(bind_addr)?;
+    create_client_endpoint_on(bind_addr, "")
+}
 
-    // Configure with skip verification for self-signed certs
-    let crypto = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
-        .with_no_client_auth();
+pub(crate) fn create_client_endpoint_on(
+    bind_addr: SocketAddr,
+    iface: &str,
+) -> Result<Endpoint, LinkError> {
+    let mut endpoint = match crate::interface::bound_udp(bind_addr, iface)? {
+        Some(socket) => Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?,
+        None => Endpoint::client(bind_addr)?,
+    };
 
+    // QUIC uses the common peer policy without the stream key logger.
+    let crypto = crate::tls::peer_client_config();
     let mut client_config = quinn::ClientConfig::new(Arc::new(
         quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
             .map_err(|e| LinkError::Tls(e.to_string()))?,
@@ -242,11 +228,7 @@ pub fn create_server_endpoint(
     cert: rustls::pki_types::CertificateDer<'static>,
     key: rustls::pki_types::PrivateKeyDer<'static>,
 ) -> Result<Endpoint, LinkError> {
-    let server_crypto = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .map_err(|e| LinkError::Tls(e.to_string()))?;
-
+    let server_crypto = crate::tls::peer_server_config(cert, key)?;
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
         quinn::crypto::rustls::QuicServerConfig::try_from(server_crypto)
             .map_err(|e| LinkError::Tls(e.to_string()))?,
@@ -255,54 +237,4 @@ pub fn create_server_endpoint(
 
     let endpoint = Endpoint::server(server_config, bind_addr)?;
     Ok(endpoint)
-}
-
-/// Skip server certificate verification (for self-signed certs).
-#[derive(Debug)]
-struct SkipServerVerification;
-
-impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::RSA_PKCS1_SHA384,
-            rustls::SignatureScheme::RSA_PKCS1_SHA512,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-            rustls::SignatureScheme::ECDSA_NISTP521_SHA512,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA384,
-            rustls::SignatureScheme::RSA_PSS_SHA512,
-            rustls::SignatureScheme::ED25519,
-        ]
-    }
 }

@@ -34,13 +34,7 @@ pub fn ed_to_curve25519_public(ed_public: &PublicKey) -> Option<BoxPub> {
 pub fn ed25519_private_to_x25519(ed_private: &PrivateKey) -> BoxPriv {
     use sha2::{Digest, Sha512};
 
-    // Get the seed (first 32 bytes)
-    let seed: [u8; 32] = ed_private.as_bytes()[..32].try_into().unwrap();
-
-    // Hash with SHA-512 (standard Ed25519 derivation)
-    let mut hasher = Sha512::new();
-    hasher.update(&seed);
-    let hash = hasher.finalize();
+    let hash = Sha512::digest(ed_private.seed());
 
     // Take first 32 bytes and clamp
     let mut x25519_key: [u8; 32] = hash[..32].try_into().unwrap();

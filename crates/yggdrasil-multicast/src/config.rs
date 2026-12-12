@@ -3,7 +3,7 @@
 use regex::Regex;
 
 /// Configuration for a specific multicast interface.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MulticastInterfaceConfig {
     /// Compiled regular expression to match interface names.
     pub regex: Regex,
@@ -17,6 +17,18 @@ pub struct MulticastInterfaceConfig {
     pub priority: u8,
     /// Password for multicast peers.
     pub password: String,
+}
+
+impl std::fmt::Debug for MulticastInterfaceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MulticastInterfaceConfig")
+            .field("regex", &self.regex)
+            .field("beacon", &self.beacon)
+            .field("listen", &self.listen)
+            .field("port", &self.port)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MulticastInterfaceConfig {
@@ -34,14 +46,7 @@ impl MulticastInterfaceConfig {
 
     /// Create a configuration that matches all interfaces.
     pub fn all() -> Self {
-        Self {
-            regex: Regex::new(".*").unwrap(),
-            beacon: true,
-            listen: true,
-            port: 0,
-            priority: 0,
-            password: String::new(),
-        }
+        Self::new(".*", true, true).expect("valid wildcard regex")
     }
 
     /// Set the port.
@@ -72,11 +77,33 @@ pub struct MulticastConfig {
     pub group_addr: String,
 }
 
+impl MulticastConfig {
+    /// Use the standard group with the explicit interface list, including
+    /// an empty list when discovery is disabled.
+    pub fn new(interfaces: Vec<MulticastInterfaceConfig>) -> Self {
+        Self {
+            interfaces,
+            group_addr: "[ff02::114]:9001".into(),
+        }
+    }
+}
+
 impl Default for MulticastConfig {
     fn default() -> Self {
-        Self {
-            interfaces: vec![MulticastInterfaceConfig::all()],
-            group_addr: "[ff02::114]:9001".to_string(),
-        }
+        Self::new(vec![MulticastInterfaceConfig::all()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_empty_selection_does_not_enable_discovery() {
+        let none = MulticastConfig::new(Vec::new());
+        let default = MulticastConfig::default();
+        assert!(none.interfaces.is_empty());
+        assert_eq!(default.interfaces.len(), 1);
+        assert_eq!(none.group_addr, default.group_addr);
     }
 }

@@ -8,15 +8,21 @@ rust-version.workspace = true
 description = "TUN interface for the Yggdrasil network"
 
 [dependencies]
-yggdrasil-types.workspace = true
 yggdrasil-address.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync", "macros"] }
 tracing.workspace = true
 thiserror.workspace = true
-async-trait.workspace = true
-tun-rs = { version = "2.7", features = ["async"] }
+tun-rs.workspace = true
 net-route.workspace = true
 
-[build-dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+# Inspect the same kernel messages as net-route when retiring an owned route.
+futures.workspace = true
+netlink-packet-route = "0.19"
+rtnetlink = "0.14"
 
-[target.'cfg(windows)'.build-dependencies]
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }

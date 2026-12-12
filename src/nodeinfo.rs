@@ -25,13 +25,54 @@ pub type DebugSelfFn = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 /// Lists peer or tree public keys for debug replies.
 pub type DebugKeysFn = Arc<dyn Fn() -> Vec<PublicKey> + Send + Sync>;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Query {
+    NodeInfo,
+    DebugSelf,
+    DebugPeers,
+    DebugTree,
+}
+
+impl Query {
+    fn packet(self) -> Vec<u8> {
+        match self {
+            Self::NodeInfo => vec![SESSION_PROTO, PROTO_NODEINFO_REQUEST],
+            Self::DebugSelf => debug_payload(DEBUG_GET_SELF_REQUEST),
+            Self::DebugPeers => debug_payload(DEBUG_GET_PEERS_REQUEST),
+            Self::DebugTree => debug_payload(DEBUG_GET_TREE_REQUEST),
+        }
+    }
+}
+
+// There is no request ID on the wire. Only the newest waiter for a given
+// peer and reply type can receive a response.
+type ReplyKey = (PublicKey, Query);
+type Pending = Mutex<HashMap<ReplyKey, oneshot::Sender<Vec<u8>>>>;
+
+struct Waiter<'a> {
+    pending: &'a Pending,
+    key: ReplyKey,
+    rx: oneshot::Receiver<Vec<u8>>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        // Also run when the caller cancels. Never evict a live replacement.
+        self.rx.close();
+        let mut pending = self.pending.lock();
+        if pending
+            .get(&self.key)
+            .is_some_and(oneshot::Sender::is_closed)
+        {
+            pending.remove(&self.key);
+        }
+    }
+}
+
 /// Local nodeinfo plus pending remote callbacks (nodeinfo and debug proto).
 pub struct NodeInfoHub {
     local: RwLock<serde_json::Value>,
-    pending: Mutex<HashMap<[u8; 32], oneshot::Sender<Vec<u8>>>>,
-    pending_self: Mutex<HashMap<[u8; 32], oneshot::Sender<Vec<u8>>>>,
-    pending_peers: Mutex<HashMap<[u8; 32], oneshot::Sender<Vec<u8>>>>,
-    pending_tree: Mutex<HashMap<[u8; 32], oneshot::Sender<Vec<u8>>>>,
+    pending: Pending,
     send: RwLock<Option<SessionSendFn>>,
     debug_self: RwLock<Option<DebugSelfFn>>,
     debug_peers: RwLock<Option<DebugKeysFn>>,
@@ -43,9 +84,6 @@ impl NodeInfoHub {
         Self {
             local: RwLock::new(local),
             pending: Mutex::new(HashMap::new()),
-            pending_self: Mutex::new(HashMap::new()),
-            pending_peers: Mutex::new(HashMap::new()),
-            pending_tree: Mutex::new(HashMap::new()),
             send: RwLock::new(None),
             debug_self: RwLock::new(None),
             debug_peers: RwLock::new(None),
@@ -81,160 +119,97 @@ impl NodeInfoHub {
     ///
     /// A nodeinfo request returns the response session payload to send back.
     pub fn handle_incoming(&self, from: &PublicKey, proto: &[u8]) -> Option<Vec<u8>> {
-        if proto.is_empty() {
-            return None;
-        }
-        match proto[0] {
-            PROTO_NODEINFO_REQUEST => {
-                let json = serde_json::to_vec(&*self.local.read()).ok()?;
-                let mut out = Vec::with_capacity(2 + json.len());
-                out.push(SESSION_PROTO);
-                out.push(PROTO_NODEINFO_RESPONSE);
-                out.extend_from_slice(&json);
-                Some(out)
+        let (query, data) = match proto {
+            [PROTO_NODEINFO_REQUEST, ..] => {
+                let mut out = vec![SESSION_PROTO, PROTO_NODEINFO_RESPONSE];
+                serde_json::to_writer(&mut out, &*self.local.read()).ok()?;
+                return Some(out);
             }
-            PROTO_NODEINFO_RESPONSE => {
-                if let Some(tx) = self.pending.lock().remove(from.as_bytes()) {
-                    let _ = tx.send(proto[1..].to_vec());
-                }
-                None
-            }
-            PROTO_DEBUG => self.handle_debug(from, &proto[1..]),
-            _ => None,
-        }
-    }
-
-    fn handle_debug(&self, from: &PublicKey, body: &[u8]) -> Option<Vec<u8>> {
-        if body.is_empty() {
-            return None;
-        }
-        match body[0] {
-            DEBUG_GET_SELF_REQUEST => {
-                let json = self
-                    .debug_self
-                    .read()
-                    .as_ref()
+            [PROTO_DEBUG, DEBUG_GET_SELF_REQUEST, ..] => {
+                let callback = self.debug_self.read().clone();
+                let json = callback
                     .map(|f| f())
                     .unwrap_or_else(|| serde_json::json!({}));
-                let bytes = serde_json::to_vec(&json).ok()?;
-                Some(debug_payload(DEBUG_GET_SELF_RESPONSE, &bytes))
+                let mut out = debug_payload(DEBUG_GET_SELF_RESPONSE);
+                serde_json::to_writer(&mut out, &json).ok()?;
+                return Some(out);
             }
-            DEBUG_GET_SELF_RESPONSE => {
-                if let Some(tx) = self.pending_self.lock().remove(from.as_bytes()) {
-                    let _ = tx.send(body[1..].to_vec());
-                }
-                None
+            [PROTO_DEBUG, DEBUG_GET_PEERS_REQUEST, ..] => {
+                return Some(debug_keys(DEBUG_GET_PEERS_RESPONSE, &self.debug_peers));
             }
-            DEBUG_GET_PEERS_REQUEST => {
-                let keys = self
-                    .debug_peers
-                    .read()
-                    .as_ref()
-                    .map(|f| f())
-                    .unwrap_or_default();
-                Some(debug_payload(
-                    DEBUG_GET_PEERS_RESPONSE,
-                    &concat_keys(&keys),
-                ))
+            [PROTO_DEBUG, DEBUG_GET_TREE_REQUEST, ..] => {
+                return Some(debug_keys(DEBUG_GET_TREE_RESPONSE, &self.debug_tree));
             }
-            DEBUG_GET_PEERS_RESPONSE => {
-                if let Some(tx) = self.pending_peers.lock().remove(from.as_bytes()) {
-                    let _ = tx.send(body[1..].to_vec());
-                }
-                None
-            }
-            DEBUG_GET_TREE_REQUEST => {
-                let keys = self
-                    .debug_tree
-                    .read()
-                    .as_ref()
-                    .map(|f| f())
-                    .unwrap_or_default();
-                Some(debug_payload(DEBUG_GET_TREE_RESPONSE, &concat_keys(&keys)))
-            }
-            DEBUG_GET_TREE_RESPONSE => {
-                if let Some(tx) = self.pending_tree.lock().remove(from.as_bytes()) {
-                    let _ = tx.send(body[1..].to_vec());
-                }
-                None
-            }
-            _ => None,
+            [PROTO_NODEINFO_RESPONSE, data @ ..] => (Query::NodeInfo, data),
+            [PROTO_DEBUG, DEBUG_GET_SELF_RESPONSE, data @ ..] => (Query::DebugSelf, data),
+            [PROTO_DEBUG, DEBUG_GET_PEERS_RESPONSE, data @ ..] => (Query::DebugPeers, data),
+            [PROTO_DEBUG, DEBUG_GET_TREE_RESPONSE, data @ ..] => (Query::DebugTree, data),
+            _ => return None,
+        };
+        let tx = self.pending.lock().remove(&(*from, query));
+        if let Some(tx) = tx {
+            let _ = tx.send(data.to_vec());
         }
+        None
     }
 
     /// Send a nodeinfo request and wait for the JSON document.
     pub async fn request(&self, key: PublicKey) -> Result<serde_json::Value, String> {
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(*key.as_bytes(), tx);
-        if let Some(send) = self.send.read().clone() {
-            send(key, vec![SESSION_PROTO, PROTO_NODEINFO_REQUEST]);
-        }
-        match tokio::time::timeout(NODEINFO_TIMEOUT, rx).await {
-            Ok(Ok(bytes)) => serde_json::from_slice(&bytes)
-                .map_err(|e| format!("invalid nodeinfo JSON: {e}")),
-            Ok(Err(_)) => Err("nodeinfo response channel closed".to_string()),
-            Err(_) => {
-                self.pending.lock().remove(key.as_bytes());
-                Err("timed out waiting for response".to_string())
-            }
-        }
+        let bytes = self.query(key, Query::NodeInfo).await?;
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid nodeinfo JSON: {e}"))
     }
 
     /// Send a debug getSelf request and wait for the JSON document.
     pub async fn request_debug_self(&self, key: PublicKey) -> Result<serde_json::Value, String> {
-        let bytes = self
-            .request_debug(&self.pending_self, key, DEBUG_GET_SELF_REQUEST)
-            .await?;
+        let bytes = self.query(key, Query::DebugSelf).await?;
         serde_json::from_slice(&bytes).map_err(|e| format!("invalid debug JSON: {e}"))
     }
 
     /// Send a debug getPeers request and wait for concatenated keys.
     pub async fn request_debug_peers(&self, key: PublicKey) -> Result<Vec<u8>, String> {
-        self.request_debug(&self.pending_peers, key, DEBUG_GET_PEERS_REQUEST)
-            .await
+        self.query(key, Query::DebugPeers).await
     }
 
     /// Send a debug getTree request and wait for concatenated keys.
     pub async fn request_debug_tree(&self, key: PublicKey) -> Result<Vec<u8>, String> {
-        self.request_debug(&self.pending_tree, key, DEBUG_GET_TREE_REQUEST)
-            .await
+        self.query(key, Query::DebugTree).await
     }
 
-    async fn request_debug(
-        &self,
-        pending: &Mutex<HashMap<[u8; 32], oneshot::Sender<Vec<u8>>>>,
-        key: PublicKey,
-        dtype: u8,
-    ) -> Result<Vec<u8>, String> {
+    async fn query(&self, key: PublicKey, query: Query) -> Result<Vec<u8>, String> {
         let (tx, rx) = oneshot::channel();
-        pending.lock().insert(*key.as_bytes(), tx);
-        if let Some(send) = self.send.read().clone() {
-            send(key, vec![SESSION_PROTO, PROTO_DEBUG, dtype]);
+        let mut waiter = Waiter {
+            pending: &self.pending,
+            key: (key, query),
+            rx,
+        };
+        self.pending.lock().insert(waiter.key, tx);
+
+        let send = self.send.read().clone();
+        if let Some(send) = send {
+            send(key, query.packet());
         }
-        match tokio::time::timeout(NODEINFO_TIMEOUT, rx).await {
+        match tokio::time::timeout(NODEINFO_TIMEOUT, &mut waiter.rx).await {
             Ok(Ok(bytes)) => Ok(bytes),
-            Ok(Err(_)) => Err("debug response channel closed".to_string()),
-            Err(_) => {
-                pending.lock().remove(key.as_bytes());
-                Err("timed out waiting for response".to_string())
+            Ok(Err(_)) if query == Query::NodeInfo => {
+                Err("nodeinfo response channel closed".into())
             }
+            Ok(Err(_)) => Err("debug response channel closed".into()),
+            Err(_) => Err("timed out waiting for response".into()),
         }
     }
 }
 
-fn debug_payload(dtype: u8, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + data.len());
-    out.push(SESSION_PROTO);
-    out.push(PROTO_DEBUG);
-    out.push(dtype);
-    out.extend_from_slice(data);
-    out
+fn debug_payload(dtype: u8) -> Vec<u8> {
+    vec![SESSION_PROTO, PROTO_DEBUG, dtype]
 }
 
-fn concat_keys(keys: &[PublicKey]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(keys.len() * 32);
-    for k in keys {
-        out.extend_from_slice(k.as_bytes());
+fn debug_keys(dtype: u8, source: &RwLock<Option<DebugKeysFn>>) -> Vec<u8> {
+    let callback = source.read().clone();
+    let mut out = debug_payload(dtype);
+    if let Some(callback) = callback {
+        for key in callback() {
+            out.extend_from_slice(key.as_bytes());
+        }
     }
     out
 }
@@ -280,6 +255,7 @@ mod tests {
         let err = hub.request(remote).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         let elapsed = started.elapsed();
+        assert!(hub.pending.lock().is_empty());
         assert!(
             elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(8),
             "timeout was {elapsed:?}"
@@ -289,7 +265,9 @@ mod tests {
     #[test]
     fn debug_get_self_request_is_answered() {
         let hub = NodeInfoHub::new(serde_json::json!({}));
-        hub.set_debug_self(Arc::new(|| serde_json::json!({"key": "abc", "routing_entries": "1"})));
+        hub.set_debug_self(Arc::new(
+            || serde_json::json!({"key": "abc", "routing_entries": "1"}),
+        ));
         let from = PrivateKey::generate().public_key();
         let reply = hub
             .handle_incoming(&from, &[PROTO_DEBUG, DEBUG_GET_SELF_REQUEST])
@@ -348,9 +326,97 @@ mod tests {
         let err = hub.request_debug_self(remote).await.unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         let elapsed = started.elapsed();
+        assert!(hub.pending.lock().is_empty());
         assert!(
             elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(8),
             "timeout was {elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn requests_are_isolated_by_remote_and_reply_type() {
+        let hub = NodeInfoHub::new(serde_json::json!({}));
+        let first = PrivateKey::generate().public_key();
+        let second = PrivateKey::generate().public_key();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.set_send(Arc::new(move |key, payload| {
+            tx.send((key, payload)).unwrap()
+        }));
+
+        let replies = async {
+            let mut sent = Vec::new();
+            for _ in 0..5 {
+                sent.push(
+                    tokio::time::timeout(Duration::from_secs(1), rx.recv())
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+            assert!(sent.contains(&(first, vec![2, 1])));
+            assert!(sent.contains(&(first, vec![2, 255, 1])));
+            assert!(sent.contains(&(first, vec![2, 255, 3])));
+            assert!(sent.contains(&(first, vec![2, 255, 5])));
+            assert!(sent.contains(&(second, vec![2, 255, 5])));
+            for ignored in [&[][..], &[255], &[255, 77, 9], &[11, 3]] {
+                assert_eq!(hub.handle_incoming(&first, ignored), None);
+            }
+            hub.handle_incoming(&second, &[255, 6, 8]);
+            hub.handle_incoming(&first, &[255, 6, 7]);
+            hub.handle_incoming(&first, &[255, 4, 6]);
+            hub.handle_incoming(&first, &[255, 2, b'5']);
+            hub.handle_incoming(&first, &[2, b'4']);
+        };
+
+        let (info, debug, peers, tree, other, ()) = tokio::join!(
+            hub.request(first),
+            hub.request_debug_self(first),
+            hub.request_debug_peers(first),
+            hub.request_debug_tree(first),
+            hub.request_debug_tree(second),
+            replies,
+        );
+        assert_eq!(info.unwrap(), 4);
+        assert_eq!(debug.unwrap(), 5);
+        assert_eq!(peers.unwrap(), vec![6]);
+        assert_eq!(tree.unwrap(), vec![7]);
+        assert_eq!(other.unwrap(), vec![8]);
+    }
+
+    #[tokio::test]
+    async fn only_latest_waiter_for_the_same_reply_wins() {
+        let hub = NodeInfoHub::new(serde_json::json!({}));
+        let key = PrivateKey::generate().public_key();
+        let mut old = std::pin::pin!(hub.request(key));
+        let mut current = std::pin::pin!(hub.request(key));
+        for task in [&mut old, &mut current] {
+            tokio::select! {
+                biased;
+                _ = task => panic!("waiting for nodeinfo"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        assert_eq!(old.await.unwrap_err(), "nodeinfo response channel closed");
+        hub.handle_incoming(&key, &[PROTO_NODEINFO_RESPONSE, b'1']);
+        assert_eq!(current.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_query_cleans_up_without_unsubscribing_a_replacement() {
+        let hub = NodeInfoHub::new(serde_json::json!({}));
+        let key = PrivateKey::generate().public_key();
+        let mut old = Box::pin(hub.request_debug_tree(key));
+        let mut replacement = Box::pin(hub.request_debug_tree(key));
+        for task in [&mut old, &mut replacement] {
+            tokio::select! {
+                biased;
+                _ = task => panic!("waiting for debug tree"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        drop(old);
+        assert_eq!(hub.pending.lock().len(), 1);
+        drop(replacement);
+        assert!(hub.pending.lock().is_empty());
     }
 }

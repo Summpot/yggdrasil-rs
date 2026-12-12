@@ -2,31 +2,74 @@
 //!
 //! This module provides link implementation over Unix domain sockets.
 
-#[cfg(unix)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
-#[cfg(unix)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::net::UnixStream;
-use tokio::sync::Mutex;
+use tokio::net::{UnixListener, UnixStream};
 use yggdrasil_types::PublicKey;
 
+use crate::framed::FramedStream;
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
-/// A Unix socket link (only available on Unix platforms).
-#[cfg(unix)]
-pub struct UnixLink {
-    info: LinkInfo,
-    stream: Mutex<UnixStream>,
-    connected: AtomicBool,
-    config: LinkConfig,
+/// Bind a filesystem socket in a directory controlled by the caller.
+///
+/// Peer listeners and admin sockets may reclaim a socket left by an earlier
+/// run. Probe non-blockingly before reclaiming a stale stream socket. The
+/// caller must still control the directory during the final check and unlink.
+pub fn bind_listener(path: &Path) -> std::io::Result<UnixListener> {
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileTypeExt;
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_socket() => reclaim_stale_socket(path, &meta)?,
+        Ok(_) => {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "socket path is not a socket",
+            ));
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    UnixListener::bind(path)
 }
 
-#[cfg(unix)]
+fn reclaim_stale_socket(path: &Path, original: &std::fs::Metadata) -> std::io::Result<()> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    probe.set_nonblocking(true)?;
+    let in_use = || Error::new(ErrorKind::AddrInUse, "Unix socket is in use");
+    match probe.connect(&SockAddr::unix(path)?) {
+        Ok(()) => return Err(in_use()),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+        Err(e) => return Err(e),
+    }
+    // A concurrent startup may have replaced the stale directory entry.
+    let current = fs::symlink_metadata(path)?;
+    if !current.file_type().is_socket()
+        || current.dev() != original.dev()
+        || current.ino() != original.ino()
+    {
+        return Err(in_use());
+    }
+    fs::remove_file(path)
+}
+
+/// A Unix socket link (only available on Unix platforms).
+pub struct UnixLink {
+    info: LinkInfo,
+    stream: FramedStream<UnixStream>,
+}
+
 impl UnixLink {
     /// Create a new Unix socket link from an established connection.
     pub fn new(
@@ -48,9 +91,7 @@ impl UnixLink {
                 outbound,
                 established: Instant::now(),
             },
-            stream: Mutex::new(stream),
-            connected: AtomicBool::new(true),
-            config,
+            stream: FramedStream::new(stream, config.max_message_size),
         }
     }
 
@@ -69,7 +110,6 @@ impl UnixLink {
     }
 }
 
-#[cfg(unix)]
 #[async_trait]
 impl Link for UnixLink {
     fn info(&self) -> &LinkInfo {
@@ -77,76 +117,69 @@ impl Link for UnixLink {
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.stream.send(data).await
     }
 
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-
-        Ok(buf)
+        self.stream.recv().await
     }
 
     async fn close(&self) -> Result<(), LinkError> {
-        self.connected.store(false, Ordering::Release);
-        let mut stream = self.stream.lock().await;
-        stream.shutdown().await?;
-        Ok(())
+        self.stream.close().await
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.stream.is_connected()
     }
 }
 
-// Provide a stub implementation for non-Unix platforms
-#[cfg(not(unix))]
-pub struct UnixLink {
-    _private: (),
-}
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::symlink;
 
-#[cfg(not(unix))]
-impl UnixLink {
-    /// Unix sockets are not available on this platform.
-    pub fn new(_stream: (), _remote_key: PublicKey, _outbound: bool, _config: LinkConfig) -> Self {
-        panic!("Unix sockets are not available on this platform")
+    #[tokio::test]
+    async fn a_datagram_socket_is_not_a_stale_stream() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = std::env::temp_dir().join(format!("ygg-dgram-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("other.sock");
+        let server = UnixDatagram::bind(&path).unwrap();
+        assert!(bind_listener(&path).is_err());
+        let client = UnixDatagram::unbound().unwrap();
+        assert_eq!(client.send_to(b"alive", &path).unwrap(), 5);
+        server.set_nonblocking(true).unwrap();
+        let mut buf = [0; 5];
+        assert_eq!(server.recv(&mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"alive");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reclaims_sockets_but_preserves_other_directory_entries() {
+        let dir = std::env::temp_dir().join(format!("ygg-listen-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("nested").join("socket");
+        drop(bind_listener(&path).unwrap());
+        drop(bind_listener(&path).unwrap());
+        fs::remove_file(&path).unwrap();
+
+        let file = dir.join("config");
+        fs::write(&file, "keep").unwrap();
+        symlink(&file, &path).unwrap();
+        for entry in [&file, &path, &dir] {
+            assert_eq!(
+                bind_listener(entry).unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+        }
+        assert_eq!(fs::read_link(&path).unwrap(), file);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        fs::remove_file(file).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 }

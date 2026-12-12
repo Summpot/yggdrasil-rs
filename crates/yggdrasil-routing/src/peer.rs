@@ -122,16 +122,20 @@ impl PeerManager {
 
     /// Add a new peer connection with an explicitly assigned port.
     pub fn add_peer_with_port(&mut self, key: PublicKey, port: PeerPort, priority: u8) -> PeerInfo {
-        // If this port is already in use by another peer, drop the old mapping.
-        if let Some(existing_key) = self.ports.get(&port).copied() {
-            if existing_key != key {
-                if let Some(entry) = self.peers.get_mut(&existing_key) {
-                    entry.remove(&port);
-                    if entry.is_empty() {
-                        self.peers.remove(&existing_key);
-                    }
-                }
-            }
+        self.insert_connection(key, port, priority).0
+    }
+
+    /// Return the displaced key to the router so it can retire the old
+    /// peer's control state if this was its last stream.
+    pub(crate) fn insert_connection(
+        &mut self,
+        key: PublicKey,
+        port: PeerPort,
+        priority: u8,
+    ) -> (PeerInfo, Option<PublicKey>) {
+        let displaced = self.key_for_port(port).filter(|old| *old != key);
+        if let Some(old) = displaced {
+            self.remove_peer(&old, port);
         }
 
         let order = self.order;
@@ -145,7 +149,7 @@ impl PeerManager {
             .insert(port, info.clone());
         self.ports.insert(port, key);
 
-        info
+        (info, displaced)
     }
 
     /// Add a new peer connection, allocating a port if none is provided.
@@ -156,16 +160,26 @@ impl PeerManager {
 
     /// Remove a peer connection.
     pub fn remove_peer(&mut self, key: &PublicKey, port: PeerPort) -> bool {
-        if let Some(key_peers) = self.peers.get_mut(key) {
-            if key_peers.remove(&port).is_some() {
-                if key_peers.is_empty() {
-                    self.peers.remove(key);
-                    self.ports.remove(&port);
-                }
-                return true;
+        let Some(connections) = self.peers.get_mut(key) else {
+            return false;
+        };
+        if connections.remove(&port).is_none() {
+            return false;
+        }
+        self.ports.remove(&port);
+        if connections.is_empty() {
+            self.peers.remove(key);
+        }
+        true
+    }
+
+    /// Signature responses authenticate a peer key, not an individual port.
+    pub(crate) fn update_latency(&mut self, key: &PublicKey, rtt: Duration) {
+        if let Some(connections) = self.peers.get_mut(key) {
+            for info in connections.values_mut() {
+                info.update_latency(rtt);
             }
         }
-        false
     }
 
     /// Get peer info by key.
@@ -210,7 +224,7 @@ impl PeerManager {
 
     /// Get the number of total connections.
     pub fn connection_count(&self) -> usize {
-        self.peers.values().map(|p| p.len()).sum()
+        self.ports.len()
     }
 }
 

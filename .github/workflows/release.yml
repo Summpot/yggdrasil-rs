@@ -26,14 +26,21 @@ jobs:
     steps:
       - name: Get version from tag
         id: get_version
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" == "workflow_dispatch" ]; then
-            VERSION="${{ inputs.tag }}"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            version=$REQUESTED_TAG
           else
-            VERSION="${GITHUB_REF#refs/tags/}"
+            version=$GITHUB_REF_NAME
           fi
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "Version: ${VERSION}"
+          # The tag also forms part of a local archive name and image metadata.
+          git check-ref-format "refs/tags/$version"
+          [[ "$version" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$ ]] || {
+            echo "Release tags must be safe filename components" >&2
+            exit 1
+          }
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Create Release
         id: create_release
@@ -56,28 +63,14 @@ jobs:
 
   upload-release-assets:
     name: Upload Release Assets
+    env:
+      ASSET: ${{ matrix.artifact.name }}-${{ needs.create-release.outputs.version }}.${{ matrix.artifact.ext }}
     needs: [create-release, build-binaries]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        artifact:
-          - name: yggdrasil-linux-amd64
-            ext: tar.gz
-          - name: yggdrasil-linux-arm64
-            ext: tar.gz
-          - name: yggdrasil-linux-amd64-musl
-            ext: tar.gz
-          - name: yggdrasil-linux-arm64-musl
-            ext: tar.gz
-          - name: yggdrasil-windows-amd64
-            ext: zip
-          - name: yggdrasil-windows-arm64
-            ext: zip
-          - name: yggdrasil-macos-amd64
-            ext: tar.gz
-          - name: yggdrasil-macos-arm64
-            ext: tar.gz
+        artifact: ${{ fromJSON(needs.build-binaries.outputs.archives) }}
 
     steps:
       - name: Download artifact
@@ -87,13 +80,15 @@ jobs:
           path: ./binaries
 
       - name: Create archive with version
+        working-directory: binaries
         run: |
-          cd binaries
-          if [ "${{ matrix.artifact.ext }}" = "zip" ]; then
-            apt-get update && apt-get install -y zip
-            zip -r ../${{ matrix.artifact.name }}-${{ needs.create-release.outputs.version }}.zip *
+          if [[ "$ASSET" == *.zip ]]; then
+            test -f yggdrasil.exe
+            python3 -m zipfile -c "../$ASSET" *
           else
-            tar -czf ../${{ matrix.artifact.name }}-${{ needs.create-release.outputs.version }}.tar.gz *
+            # GitHub artifact downloads do not preserve executable bits.
+            chmod 0755 yggdrasil
+            tar -czf "../$ASSET" -- *
           fi
 
       - name: Upload Release Asset
@@ -102,120 +97,58 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           upload_url: ${{ needs.create-release.outputs.upload_url }}
-          asset_path: ./${{ matrix.artifact.name }}-${{ needs.create-release.outputs.version }}.${{ matrix.artifact.ext }}
-          asset_name: ${{ matrix.artifact.name }}-${{ needs.create-release.outputs.version }}.${{ matrix.artifact.ext }}
+          asset_path: ./${{ env.ASSET }}
+          asset_name: ${{ env.ASSET }}
           asset_content_type: application/octet-stream
 
   release-docker-amd64:
     name: Release Docker Image (linux/amd64)
-    needs: [create-release, upload-release-assets]
-    runs-on: ubuntu-latest
+    needs: [create-release, build-binaries, upload-release-assets]
+    runs-on: ${{ fromJSON(needs.build-binaries.outputs.images).amd64.os }}
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      tag: ${{ steps.image.outputs.release-tag }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        
-      - name: Download release asset
-        uses: robinraju/release-downloader@v1
+      - uses: actions/checkout@v4
         with:
-          tag: ${{ needs.create-release.outputs.version }}
-          fileName: yggdrasil-linux-amd64-musl-${{ needs.create-release.outputs.version }}.tar.gz
-          
-      - name: Extract binaries
-        run: |
-          mkdir -p binaries
-          tar -xzf yggdrasil-linux-amd64-musl-${{ needs.create-release.outputs.version }}.tar.gz -C binaries
-          ls -la binaries
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+          persist-credentials: false
+      - id: image
+        uses: ./.github/actions/publish-image
         with:
+          arch: amd64
+          artifact: ${{ fromJSON(needs.build-binaries.outputs.images).amd64.name }}
           registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}-amd64,value=${{ needs.create-release.outputs.version }}
-            type=raw,value=latest-amd64
-
-      - name: Build and push Docker image (linux/amd64)
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/amd64
-          build-args: |
-            TARGETARCH=amd64
+          version: ${{ needs.create-release.outputs.version }}
 
   release-docker-arm64:
     name: Release Docker Image (linux/arm64)
-    needs: [create-release, upload-release-assets]
-    runs-on: ubuntu-latest
+    needs: [create-release, build-binaries, upload-release-assets]
+    runs-on: ${{ fromJSON(needs.build-binaries.outputs.images).arm64.os }}
     permissions:
       contents: read
       packages: write
-
+    outputs:
+      digest: ${{ steps.image.outputs.digest }}
+      tag: ${{ steps.image.outputs.release-tag }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        
-      - name: Download release asset
-        uses: robinraju/release-downloader@v1
+      - uses: actions/checkout@v4
         with:
-          tag: ${{ needs.create-release.outputs.version }}
-          fileName: yggdrasil-linux-arm64-musl-${{ needs.create-release.outputs.version }}.tar.gz
-          
-      - name: Extract binaries
-        run: |
-          mkdir -p binaries
-          tar -xzf yggdrasil-linux-arm64-musl-${{ needs.create-release.outputs.version }}.tar.gz -C binaries
-          ls -la binaries
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+          persist-credentials: false
+      - id: image
+        uses: ./.github/actions/publish-image
         with:
+          arch: arm64
+          artifact: ${{ fromJSON(needs.build-binaries.outputs.images).arm64.name }}
           registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}-arm64,value=${{ needs.create-release.outputs.version }}
-            type=raw,value=latest-arm64
-
-      - name: Build and push Docker image (linux/arm64)
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          platforms: linux/arm64
-          build-args: |
-            TARGETARCH=arm64
+          version: ${{ needs.create-release.outputs.version }}
 
   release-docker-manifest:
     name: Create Docker Multi-arch Manifest
+    env:
+      VERSION: ${{ needs.create-release.outputs.version }}
     needs: [create-release, release-docker-amd64, release-docker-arm64]
     runs-on: ubuntu-latest
     permissions:
@@ -231,74 +164,84 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create and push multi-arch manifest
+        env:
+          AMD64_DIGEST: ${{ needs.release-docker-amd64.outputs.digest }}
+          ARM64_DIGEST: ${{ needs.release-docker-arm64.outputs.digest }}
         run: |
-          # Create manifest for version tag
-          docker buildx imagetools create -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }} \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-arm64
-          
-          # Create manifest for latest tag
-          docker buildx imagetools create -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest-arm64
-          
-          # Extract version parts for additional tags
-          VERSION=${{ needs.create-release.outputs.version }}
-          VERSION_NO_V=${VERSION#v}
-          MAJOR=$(echo $VERSION_NO_V | cut -d. -f1)
-          MINOR=$(echo $VERSION_NO_V | cut -d. -f1-2)
-          
-          # Create manifest for major.minor tag
-          docker buildx imagetools create -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${MINOR} \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-arm64
-          
-          # Create manifest for major tag
-          docker buildx imagetools create -t ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${MAJOR} \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-amd64 \
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-arm64
+          image="$REGISTRY/${IMAGE_NAME,,}"
+          release=${VERSION#v}
+          major=${release%%.*}
+          minor=${release#*.}
+          minor="$major.${minor%%.*}"
+          docker buildx imagetools create \
+            -t "$image:$VERSION" -t "$image:latest" \
+            -t "$image:$minor" -t "$image:$major" \
+            "$image@$AMD64_DIGEST" "$image@$ARM64_DIGEST"
 
       - name: Generate image digest
         id: digest
         run: |
-          DIGEST=$(docker buildx imagetools inspect ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }} --format '{{.Manifest.Digest}}')
-          echo "digest=${DIGEST}" >> $GITHUB_OUTPUT
-          echo "Image digest: ${DIGEST}"
+          image="$REGISTRY/${IMAGE_NAME,,}"
+          digest=$(docker buildx imagetools inspect "$image:$VERSION" --format '{{.Manifest.Digest}}')
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
       - name: Create release notes
+        shell: python
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          AMD64_TAG: ${{ needs.release-docker-amd64.outputs.tag }}
+          ARM64_TAG: ${{ needs.release-docker-arm64.outputs.tag }}
         run: |
-          cat << EOF > release-notes.md
-          ## Docker Images
-          
-          Published to GitHub Container Registry:
-          
-          \`\`\`bash
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}
-          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          \`\`\`
-          
-          **Image Digest**: \`${{ steps.digest.outputs.digest }}\`
-          
-          **Multi-platform support**: linux/amd64, linux/arm64
-          
-          **Architecture-specific images**:
-          - \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-amd64\`
-          - \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}-arm64\`
-          
-          ### Quick Start
-          
-          \`\`\`bash
-          # Generate configuration
-          docker run --rm ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }} gen-conf > config.hjson
-          
-          # Run Yggdrasil
+          import os
+          from pathlib import Path
+
+          repo = os.environ["REGISTRY"] + "/" + os.environ["IMAGE_NAME"].lower()
+          image = repo + ":" + os.environ["VERSION"]
+          notes = f"""## Docker images
+
+          Pull the tagged release or the latest image from GitHub Container Registry.
+
+          ```sh
+          docker pull {image}
+          docker pull {repo}:latest
+          ```
+
+          The image digest is `{os.environ["DIGEST"]}`.
+
+          | Platform | Image |
+          | --- | --- |
+          | linux/amd64 | `{repo}:{os.environ["AMD64_TAG"]}` |
+          | linux/arm64 | `{repo}:{os.environ["ARM64_TAG"]}` |
+
+          ### Run on Linux
+
+          Generate a private configuration once. Keep the file across upgrades
+          to preserve the node identity. Skip this step if you already have a config.
+
+          ```sh
+          (
+            umask 077
+            set -C
+            docker run --rm {image} generate-config > config.hjson
+          )
+          ```
+
+          This example shares the host network and allows the node to configure
+          the host TUN device and routes. Review the config before starting.
+
+          ```sh
           docker run -d --name yggdrasil \\
-            --net=host \\
-            --cap-add=NET_ADMIN \\
-            -v \$(pwd)/config.hjson:/etc/yggdrasil/config.hjson \\
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.create-release.outputs.version }}
-          \`\`\`
-          EOF
+            --net=host --cap-add=NET_ADMIN --device=/dev/net/tun \\
+            -v "$PWD/config.hjson:/etc/yggdrasil/yggdrasil.conf:ro" \\
+            {image}
+          ```
+
+          The health check uses the default Linux admin socket. For a custom
+          listener, set `YGGDRASIL_ADMIN_ENDPOINT` to its URI.
+          """
+          Path("release-notes.md").write_text(notes, encoding="utf-8")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(notes)
 
       - name: Update release with Docker info
         uses: actions/github-script@v7
@@ -307,13 +250,13 @@ jobs:
           script: |
             const fs = require('fs');
             const releaseNotes = fs.readFileSync('release-notes.md', 'utf8');
-            
+
             const release = await github.rest.repos.getReleaseByTag({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              tag: '${{ needs.create-release.outputs.version }}'
+              tag: process.env.VERSION
             });
-            
+
             await github.rest.repos.updateRelease({
               owner: context.repo.owner,
               repo: context.repo.repo,

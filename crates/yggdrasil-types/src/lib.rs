@@ -16,8 +16,10 @@ pub type SecretKey = PrivateKey;
 pub mod sizes {
     /// Size of an Ed25519 public key in bytes
     pub const PUBLIC_KEY_SIZE: usize = 32;
-    /// Size of an Ed25519 private key in bytes
-    pub const PRIVATE_KEY_SIZE: usize = 64;
+    /// Size of an Ed25519 seed in bytes
+    pub const PRIVATE_SEED_SIZE: usize = ed25519_dalek::SECRET_KEY_LENGTH;
+    /// Size of an Ed25519 keypair, encoded as seed followed by public key
+    pub const PRIVATE_KEY_SIZE: usize = PRIVATE_SEED_SIZE + PUBLIC_KEY_SIZE;
     /// Size of an Ed25519 signature in bytes
     pub const SIGNATURE_SIZE: usize = 64;
     /// Size of an X25519 public key in bytes

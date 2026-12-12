@@ -2,27 +2,23 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tokio_rustls::server::TlsStream as ServerTlsStream;
-use tokio_rustls::TlsConnector;
 use yggdrasil_types::PublicKey;
 
+use crate::framed::FramedStream;
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
 /// A TLS-wrapped TCP link (client side).
 pub struct TlsClientLink {
     info: LinkInfo,
-    stream: Mutex<ClientTlsStream<TcpStream>>,
-    connected: AtomicBool,
-    config: LinkConfig,
+    stream: FramedStream<ClientTlsStream<TcpStream>>,
 }
 
 impl TlsClientLink {
@@ -43,9 +39,7 @@ impl TlsClientLink {
                 outbound: true,
                 established: Instant::now(),
             },
-            stream: Mutex::new(stream),
-            connected: AtomicBool::new(true),
-            config,
+            stream: FramedStream::new(stream, config.max_message_size),
         }
     }
 
@@ -91,72 +85,26 @@ impl Link for TlsClientLink {
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.stream.send(data).await
     }
 
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-
-        Ok(buf)
+        self.stream.recv().await
     }
 
     async fn close(&self) -> Result<(), LinkError> {
-        self.connected.store(false, Ordering::Release);
-        let mut stream = self.stream.lock().await;
-        stream.shutdown().await?;
-        Ok(())
+        self.stream.close().await
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.stream.is_connected()
     }
 }
 
 /// A TLS-wrapped TCP link (server side).
 pub struct TlsServerLink {
     info: LinkInfo,
-    stream: Mutex<ServerTlsStream<TcpStream>>,
-    connected: AtomicBool,
-    config: LinkConfig,
+    stream: FramedStream<ServerTlsStream<TcpStream>>,
 }
 
 impl TlsServerLink {
@@ -177,9 +125,7 @@ impl TlsServerLink {
                 outbound: false,
                 established: Instant::now(),
             },
-            stream: Mutex::new(stream),
-            connected: AtomicBool::new(true),
-            config,
+            stream: FramedStream::new(stream, config.max_message_size),
         }
     }
 }
@@ -191,93 +137,59 @@ impl Link for TlsServerLink {
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.stream.send(data).await
     }
 
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-
-        Ok(buf)
+        self.stream.recv().await
     }
 
     async fn close(&self) -> Result<(), LinkError> {
-        self.connected.store(false, Ordering::Release);
-        let mut stream = self.stream.lock().await;
-        stream.shutdown().await?;
-        Ok(())
+        self.stream.close().await
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.stream.is_connected()
     }
 }
 
-/// Create a default TLS client configuration that skips certificate verification.
-/// This is used for self-signed certificates in Yggdrasil.
-/// Supports SSLKEYLOGFILE environment variable for Wireshark decryption via rustls.
-pub fn create_insecure_client_config() -> Arc<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder()
+// Shared transport policy. QUIC consumes the raw configs, while the TLS
+// stream API also supports explicit key logging via SSLKEYLOGFILE.
+pub(crate) fn peer_client_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier))
-        .with_no_client_auth();
+        .with_no_client_auth()
+}
 
-    // Enable key logging via rustls' built-in SSLKEYLOGFILE support
+/// Create a TLS client configuration for the self-signed peering transport.
+///
+/// Certificate chains and TLS signatures are not verified here. The caller
+/// must authenticate the peer separately. Supports SSLKEYLOGFILE.
+pub fn create_insecure_client_config() -> Arc<rustls::ClientConfig> {
+    let mut config = peer_client_config();
     config.key_log = Arc::new(rustls::KeyLogFile::new());
 
     Arc::new(config)
 }
 
+pub(crate) fn peer_server_config(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<rustls::ServerConfig, LinkError> {
+    rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|e| LinkError::Tls(e.to_string()))
+}
+
 /// Create a TLS server configuration with the given certificate and key.
-/// Supports SSLKEYLOGFILE environment variable for Wireshark decryption via rustls.
+/// Supports SSLKEYLOGFILE for stream TLS.
 pub fn create_server_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>, LinkError> {
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .map_err(|e| LinkError::Tls(e.to_string()))?;
-
-    // Enable key logging via rustls' built-in SSLKEYLOGFILE support
+    let mut config = peer_server_config(cert, key)?;
     config.key_log = Arc::new(rustls::KeyLogFile::new());
 
     Ok(Arc::new(config))
@@ -330,5 +242,23 @@ impl rustls::client::danger::ServerCertVerifier for InsecureServerVerifier {
             rustls::SignatureScheme::RSA_PSS_SHA512,
             rustls::SignatureScheme::ED25519,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    #[test]
+    fn shared_configs_used_by_quic_do_not_request_key_logging() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let server = peer_server_config(cert.cert.der().clone(), key.into()).unwrap();
+        let client = peer_client_config();
+        for label in ["CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_TRAFFIC_SECRET_0"] {
+            assert!(!client.key_log.will_log(label));
+            assert!(!server.key_log.will_log(label));
+        }
     }
 }

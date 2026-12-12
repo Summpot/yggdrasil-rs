@@ -12,7 +12,7 @@ pub fn varint_size(value: u64) -> usize {
         return 1;
     }
     let bits = 64 - value.leading_zeros() as usize;
-    (bits + 6) / 7 // Ceiling division by 7
+    bits.div_ceil(7)
 }
 
 /// Encode a u64 as a varint, appending to the output buffer.
@@ -33,37 +33,46 @@ pub fn encode_varint(out: &mut Vec<u8>, mut value: u64) -> usize {
     out.len() - start
 }
 
+/// Shared state for slice and stream decoders. The caller owns its cursor.
+#[derive(Default)]
+pub(crate) struct VarintDecoder {
+    value: u64,
+    shift: u32,
+}
+
+impl VarintDecoder {
+    pub(crate) fn push(&mut self, byte: u8) -> Result<Option<u64>, WireError> {
+        if self.shift >= u64::BITS {
+            return Err(WireError::Decode);
+        }
+        self.value |= u64::from(byte & 0x7f) << self.shift;
+        if byte & 0x80 == 0 {
+            return Ok(Some(self.value));
+        }
+        self.shift += 7;
+        Ok(None)
+    }
+}
+
 /// Decode a varint from the input slice.
 /// Returns the decoded value and the number of bytes consumed.
 pub fn decode_varint(data: &[u8]) -> Result<(u64, usize), WireError> {
-    let mut value: u64 = 0;
-    let mut shift = 0;
-
+    let mut decoder = VarintDecoder::default();
     for (i, &byte) in data.iter().enumerate() {
-        if shift > 63 {
-            return Err(WireError::Decode);
-        }
-
-        value |= ((byte & 0x7F) as u64) << shift;
-
-        if byte & 0x80 == 0 {
+        if let Some(value) = decoder.push(byte)? {
             return Ok((value, i + 1));
         }
-
-        shift += 7;
     }
-
     Err(WireError::Decode)
 }
 
 /// Chop (extract) a slice of fixed size from the data.
 /// Modifies the data slice to point to the remaining data.
-pub fn chop_slice<'a>(out: &mut [u8], data: &mut &'a [u8]) -> bool {
-    if data.len() < out.len() {
+pub fn chop_slice(out: &mut [u8], data: &mut &[u8]) -> bool {
+    let Some(bytes) = chop_bytes(data, out.len()) else {
         return false;
-    }
-    out.copy_from_slice(&data[..out.len()]);
-    *data = &data[out.len()..];
+    };
+    out.copy_from_slice(bytes);
     true
 }
 
@@ -106,17 +115,8 @@ pub fn encode_path(out: &mut Vec<u8>, path: &[PeerPort]) {
 /// Decode a path from the input data.
 /// Returns the path and the number of bytes consumed.
 pub fn decode_path(data: &[u8]) -> Result<(Vec<PeerPort>, usize), WireError> {
-    let mut path = Vec::new();
     let mut remaining = data;
-
-    loop {
-        let value = chop_varint(&mut remaining).ok_or(WireError::Decode)?;
-        if value == 0 {
-            break;
-        }
-        path.push(value);
-    }
-
+    let path = chop_path(&mut remaining).ok_or(WireError::Decode)?;
     let consumed = data.len() - remaining.len();
     Ok((path, consumed))
 }
@@ -171,6 +171,27 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_varints_match_existing_wire_bytes() {
+        for (value, encoded) in [
+            (0, &[0][..]),
+            (127, &[0x7f]),
+            (128, &[0x80, 0x01]),
+            (300, &[0xac, 0x02]),
+            (16384, &[0x80, 0x80, 0x01]),
+            (
+                u64::MAX,
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1],
+            ),
+        ] {
+            let mut buf = vec![42];
+            assert_eq!(encode_varint(&mut buf, value), encoded.len());
+            assert_eq!(&buf[1..], encoded);
+            assert_eq!(decode_varint(encoded).unwrap(), (value, encoded.len()));
+        }
+        assert!(decode_varint(&[0x80; 11]).is_err());
+    }
+
+    #[test]
     fn test_path_roundtrip() {
         let paths: &[&[PeerPort]] = &[&[], &[1], &[1, 2, 3], &[1, 127, 128, 16383, 16384]];
 
@@ -211,5 +232,18 @@ mod tests {
 
         // Try to chop more than available
         assert!(chop_bytes(&mut remaining, 5).is_none());
+    }
+
+    #[test]
+    fn path_consumption_stops_at_terminator_or_first_bad_port() {
+        let mut stream = &[1, 0x80, 1, 0, 7][..];
+        assert_eq!(decode_path(stream).unwrap(), (vec![1, 128], 4));
+        assert_eq!(chop_path(&mut stream), Some(vec![1, 128]));
+        assert_eq!(stream, &[7]);
+
+        let mut truncated = &[1, 0x80][..];
+        assert!(decode_path(truncated).is_err());
+        assert_eq!(chop_path(&mut truncated), None);
+        assert_eq!(truncated, &[0x80]);
     }
 }

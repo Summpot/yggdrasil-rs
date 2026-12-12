@@ -7,6 +7,8 @@ use std::fmt;
 
 use ed25519_dalek::{Signature as DalekSignature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand_core::OsRng;
+use subtle::ConstantTimeEq;
+use zeroize::Zeroize;
 
 use crate::error::CryptoError;
 use crate::sizes::*;
@@ -42,15 +44,10 @@ impl PublicKey {
 
     /// Verify a signature on a message.
     pub fn verify(&self, message: &[u8], signature: &Signature) -> bool {
-        match self.to_verifying_key() {
-            Ok(vk) => {
-                let sig = match DalekSignature::from_bytes(&signature.0) {
-                    sig => sig,
-                };
-                vk.verify(message, &sig).is_ok()
-            }
-            Err(_) => false,
-        }
+        self.to_verifying_key().is_ok_and(|vk| {
+            let signature = DalekSignature::from_bytes(signature.as_bytes());
+            vk.verify(message, &signature).is_ok()
+        })
     }
 
     /// Return true if this is a usable Ed25519 public key.
@@ -76,14 +73,7 @@ impl PublicKey {
     /// Check if this key is less than another key (lexicographic comparison).
     /// Used for deterministic ordering in the routing protocol.
     pub fn less(&self, other: &Self) -> bool {
-        for i in 0..PUBLIC_KEY_SIZE {
-            match self.0[i].cmp(&other.0[i]) {
-                std::cmp::Ordering::Less => return true,
-                std::cmp::Ordering::Greater => return false,
-                std::cmp::Ordering::Equal => continue,
-            }
-        }
-        false
+        self.0 < other.0
     }
 
     /// Convert to a network address representation.
@@ -141,6 +131,16 @@ impl PrivateKey {
         Self(signing_key.to_keypair_bytes())
     }
 
+    /// Derive both halves of a keypair from the Ed25519 seed.
+    pub fn from_seed(seed: &[u8; PRIVATE_SEED_SIZE]) -> Self {
+        Self(SigningKey::from_bytes(seed).to_keypair_bytes())
+    }
+
+    /// Borrow the secret seed without copying the full keypair.
+    pub fn seed(&self) -> &[u8; PRIVATE_SEED_SIZE] {
+        self.0.first_chunk().expect("fixed keypair length")
+    }
+
     /// Create a private key from raw bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
         if bytes.len() != PRIVATE_KEY_SIZE {
@@ -163,15 +163,13 @@ impl PrivateKey {
     /// Get the public key corresponding to this private key.
     pub fn public_key(&self) -> PublicKey {
         let mut pub_bytes = [0u8; PUBLIC_KEY_SIZE];
-        pub_bytes.copy_from_slice(&self.0[32..]);
+        pub_bytes.copy_from_slice(&self.0[PRIVATE_SEED_SIZE..]);
         PublicKey(pub_bytes)
     }
 
     /// Convert to a SigningKey for signing operations.
     pub fn to_signing_key(&self) -> Result<SigningKey, CryptoError> {
-        // The first 32 bytes are the seed, the last 32 bytes are the public key
-        let seed: [u8; 32] = self.0[..32].try_into().unwrap();
-        Ok(SigningKey::from_bytes(&seed))
+        Ok(SigningKey::from_bytes(self.seed()))
     }
 
     /// Sign a message with this private key.
@@ -184,8 +182,6 @@ impl PrivateKey {
 
 impl PartialEq for PrivateKey {
     fn eq(&self, other: &Self) -> bool {
-        // Use constant-time comparison for private keys
-        use subtle::ConstantTimeEq;
         self.0.ct_eq(&other.0).into()
     }
 }
@@ -213,13 +209,7 @@ impl fmt::Debug for PrivateKey {
 // Ensure private key is zeroized on drop
 impl Drop for PrivateKey {
     fn drop(&mut self) {
-        // Zero out the key bytes
-        for byte in &mut self.0 {
-            unsafe {
-                std::ptr::write_volatile(byte, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.0.zeroize();
     }
 }
 
@@ -371,37 +361,28 @@ impl fmt::Display for Addr {
     }
 }
 
-// Need subtle crate for constant-time comparison
-mod subtle {
-    pub trait ConstantTimeEq {
-        fn ct_eq(&self, other: &Self) -> Choice;
-    }
-
-    #[derive(Clone, Copy)]
-    pub struct Choice(u8);
-
-    impl From<Choice> for bool {
-        fn from(c: Choice) -> bool {
-            c.0 == 1
-        }
-    }
-
-    impl ConstantTimeEq for [u8; 64] {
-        fn ct_eq(&self, other: &Self) -> Choice {
-            let mut result = 0u8;
-            for (a, b) in self.iter().zip(other.iter()) {
-                result |= a ^ b;
-            }
-            // If result is 0, all bytes matched
-            // Use i16 to avoid overflow when shifting
-            Choice((((result as i16) - 1) >> 8) as u8 & 1)
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_and_public_key_halves_retain_distinct_roles() {
+        let pair = PrivateKey::from_seed(&[7; PRIVATE_SEED_SIZE]);
+        assert_eq!(pair.seed(), &[7; PRIVATE_SEED_SIZE]);
+        assert_eq!(pair, pair.clone());
+        assert_eq!(format!("{pair:?}"), "PrivateKey([REDACTED])");
+        for index in 0..PRIVATE_KEY_SIZE {
+            let mut bytes = *pair.as_bytes();
+            bytes[index] ^= 0x80;
+            let other = PrivateKey::from_bytes(&bytes).unwrap();
+            assert_ne!(pair, other);
+            assert_eq!(other.seed() == pair.seed(), index >= PRIVATE_SEED_SIZE);
+            assert_eq!(
+                other.public_key() == pair.public_key(),
+                index < PRIVATE_SEED_SIZE
+            );
+        }
+    }
 
     #[test]
     fn test_keypair_generation() {

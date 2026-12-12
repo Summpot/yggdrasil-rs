@@ -1,7 +1,7 @@
 //! Pathfinder for discovering routes to destinations.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 use yggdrasil_wire::{PathNotify, PathNotifyInfo, Traffic};
@@ -43,69 +43,70 @@ impl Pathfinder {
 
     /// Update our path info.
     pub fn update_info(&mut self, path: Vec<PeerPort>, key: &PrivateKey) {
-        self.info.seq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        self.info.path = path;
-        self.info.sign(key);
+        self.info = Self::signed_info(path, key);
     }
 
-    /// Check if we should send a lookup for a destination.
+    /// Sign a local snapshot for a path response. The sequence on the wire
+    /// uses Unix seconds, independent of the monotonic cache timers.
+    pub fn signed_info(path: Vec<PeerPort>, key: &PrivateKey) -> PathNotifyInfo {
+        let mut info = PathNotifyInfo {
+            seq: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            path,
+            sig: Default::default(),
+        };
+        info.sign(key);
+        info
+    }
+
+    /// The plain lookup API only consults known paths.
     pub fn should_send_lookup(&self, dest: &PublicKey) -> bool {
-        if let Some(info) = self.paths.get(dest) {
-            // Don't flood with requests
-            if info.broken {
-                return true;
-            }
-
-            return info.req_time.elapsed() >= self.config.path_throttle;
-        }
-
-        true
+        self.lookup_due(dest, None)
     }
 
-    /// Check if we should send a lookup using a transformed destination key.
+    /// Known paths take precedence over rumors sharing a transformed key.
     pub fn should_send_lookup_for(&self, dest: &PublicKey, xform: &PublicKey) -> bool {
-        if let Some(info) = self.paths.get(dest) {
-            if info.broken {
-                return true;
-            }
-
-            return info.req_time.elapsed() >= self.config.path_throttle;
-        }
-
-        if let Some(rumor) = self.rumors.get(xform) {
-            return rumor.send_time.elapsed() >= self.config.path_throttle;
-        }
-
-        true
+        self.lookup_due(dest, Some(xform))
     }
 
-    /// Record that we sent a lookup.
-    #[allow(dead_code)]
+    fn lookup_due(&self, dest: &PublicKey, xform: Option<&PublicKey>) -> bool {
+        if let Some(path) = self.paths.get(dest) {
+            return path.broken || path.req_time.elapsed() >= self.config.path_throttle;
+        }
+        xform.is_none_or(|key| self.rumor_due(key))
+    }
+
+    fn rumor_due(&self, xform: &PublicKey) -> bool {
+        self.rumors
+            .get(xform)
+            .is_none_or(|rumor| rumor.send_time.elapsed() >= self.config.path_throttle)
+    }
+
+    /// Record a lookup only if the path is already known.
     pub fn mark_lookup_sent(&mut self, dest: PublicKey) {
+        self.record_lookup(dest, None);
+    }
+
+    /// Record a lookup, starting a rumor for an unknown path.
+    pub fn mark_lookup_sent_for(&mut self, dest: PublicKey, xform: PublicKey) {
+        self.record_lookup(dest, Some(xform));
+    }
+
+    fn record_lookup(&mut self, dest: PublicKey, xform: Option<PublicKey>) {
         if let Some(info) = self.paths.get_mut(&dest) {
             info.req_time = Instant::now();
+        } else if let Some(key) = xform {
+            self.record_rumor(key);
         }
     }
 
-    /// Record that we sent a lookup, updating either the known path entry or
-    /// a rumor entry for throttling.
-    pub fn mark_lookup_sent_for(&mut self, dest: PublicKey, xform: PublicKey) {
-        if let Some(info) = self.paths.get_mut(&dest) {
-            info.req_time = Instant::now();
-            return;
-        }
-
+    fn record_rumor(&mut self, xform: PublicKey) {
         self.rumors
             .entry(xform)
             .and_modify(|r| r.send_time = Instant::now())
-            .or_insert_with(|| {
-                let mut r = PathRumor::new();
-                r.send_time = Instant::now();
-                r
-            });
+            .or_default();
     }
 
     /// Handle a path notification response.
@@ -115,53 +116,29 @@ impl Pathfinder {
         our_key: &PublicKey,
         xform_key: impl Fn(&PublicKey) -> PublicKey,
     ) -> bool {
-        // Only accept responses meant for us
-        if notify.dest != *our_key {
+        if notify.dest != *our_key || !notify.check() {
+            return false;
+        }
+        let source = notify.source;
+        if self
+            .paths
+            .get(&source)
+            .is_some_and(|existing| notify.info.seq <= existing.seq)
+        {
             return false;
         }
 
-        // Verify the signature
-        if !notify.check() {
-            return false;
+        // A signed path can arrive unsolicited. Only a matching rumor has
+        // traffic to replay, now addressed to the confirmed full key.
+        let mut path = PathInfo::new(notify.info.path.clone(), notify.info.seq);
+        path.traffic = self
+            .rumors
+            .remove(&xform_key(&source))
+            .and_then(|r| r.traffic);
+        if let Some(traffic) = &mut path.traffic {
+            traffic.dest = source;
         }
-
-        let source = &notify.source;
-
-        if let Some(existing) = self.paths.get(source) {
-            // Check if this is newer
-            if notify.info.seq <= existing.seq {
-                return false;
-            }
-
-            // Check if it actually adds new information
-            if existing.path == notify.info.path && existing.seq == notify.info.seq {
-                return false;
-            }
-        } else {
-            // Check if we have a rumor for this
-            let xform = xform_key(source);
-            if !self.rumors.contains_key(&xform) {
-                // Accept even if we didn't explicitly request it; we simply
-                // won't have any buffered traffic to replay.
-            }
-        }
-
-        // Accept the path
-        let mut path_info = PathInfo::new(notify.info.path.clone(), notify.info.seq);
-
-        // Transfer any cached traffic from rumors
-        let xform = xform_key(source);
-        if let Some(mut rumor) = self.rumors.remove(&xform) {
-            if let Some(mut traffic) = rumor.traffic.take() {
-                // The cached traffic may have been stored with a transformed
-                // destination key; rewrite it to the actual source key we just
-                // learned about so that forwarding succeeds.
-                traffic.dest = *source;
-                path_info.traffic = Some(traffic);
-            }
-        }
-
-        self.paths.insert(*source, path_info);
+        self.paths.insert(source, path);
         true
     }
 
@@ -169,7 +146,8 @@ impl Pathfinder {
     pub fn get_path(&self, dest: &PublicKey) -> Option<&Vec<PeerPort>> {
         self.paths
             .get(dest)
-            .and_then(|info| if info.broken { None } else { Some(&info.path) })
+            .filter(|info| !info.broken)
+            .map(|info| &info.path)
     }
 
     /// Snapshot of known paths: `(dest, path, sequence)`.
@@ -216,23 +194,15 @@ impl Pathfinder {
     }
 
     /// Start a rumor-based lookup for a destination.
-    #[allow(dead_code)]
     pub fn start_rumor(&mut self, _dest: PublicKey, xform: PublicKey) {
-        if let Some(rumor) = self.rumors.get_mut(&xform) {
-            if rumor.send_time.elapsed() < self.config.path_throttle {
-                return;
-            }
-            rumor.send_time = Instant::now();
-        } else {
-            let mut rumor = PathRumor::new();
-            rumor.send_time = Instant::now();
-            self.rumors.insert(xform, rumor);
+        if self.rumor_due(&xform) {
+            self.record_rumor(xform);
         }
     }
 
     /// Cache traffic for a rumored destination.
     pub fn cache_rumor_traffic(&mut self, xform: PublicKey, traffic: Box<Traffic>) {
-        let rumor = self.rumors.entry(xform).or_insert_with(PathRumor::new);
+        let rumor = self.rumors.entry(xform).or_default();
         rumor.traffic = Some(traffic);
     }
 
@@ -278,8 +248,10 @@ mod tests {
 
     #[test]
     fn test_path_broken() {
-        let mut config = RouterConfig::default();
-        config.path_timeout = std::time::Duration::from_secs(60);
+        let config = RouterConfig {
+            path_timeout: std::time::Duration::from_secs(60),
+            ..Default::default()
+        };
 
         let mut pf = Pathfinder::new(config);
         let dest = PublicKey::from([1u8; 32]);
