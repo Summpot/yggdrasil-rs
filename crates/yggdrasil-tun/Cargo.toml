@@ -9,8 +9,11 @@ description = "TUN interface for the Yggdrasil network"
 
 [dependencies]
 yggdrasil-address.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "macros"] }
 tracing.workspace = true
 thiserror.workspace = true
 tun-rs.workspace = true
 net-route.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
