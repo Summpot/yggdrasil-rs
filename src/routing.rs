@@ -3,19 +3,20 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
-use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 use yggdrasil_routing::{Router, RouterCallbacks, RouterConfig};
-use yggdrasil_session::{HandleResult, WriteResult};
 use yggdrasil_types::{PeerPort, PublicKey};
 use yggdrasil_wire::{PathBroken, PathLookup, PathNotify, PathNotifyInfo, Traffic, WirePacketType};
 
 use yggdrasil::Core;
 use yggdrasil::icmpv6;
-use yggdrasil::proto::{DecryptedPayload, classify_decrypted_payload, wrap_session_traffic};
+use yggdrasil::proto::wrap_session_traffic;
 
 mod control;
 mod delivery;
+#[cfg(test)]
+mod flow_tests;
+mod session;
 
 /// Router callbacks used by the main crate to configure bloom transforms.
 struct RoutingCallbacks;
@@ -74,22 +75,6 @@ impl RoutingRuntime {
         &self.core
     }
 
-    /// Encrypt and send an already-typed session payload (traffic or proto).
-    pub fn send_session_payload(&self, dest: PublicKey, payload: Vec<u8>) {
-        let sessions = self.core.sessions();
-        match sessions.write_to(dest, payload) {
-            WriteResult::Send { data } => self.send_encrypted_payload(dest, data),
-            WriteResult::NeedInit { dest: _, init } => match sessions.encrypt_init(&dest, &init) {
-                Ok(init_data) => self.send_encrypted_payload(dest, init_data),
-                Err(e) => warn!(
-                    dest = %hex::encode(&dest.as_bytes()[..8]),
-                    error = %e,
-                    "Failed to encrypt session init"
-                ),
-            },
-        }
-    }
-
     /// Handle IPv6 packet read from TUN.
     ///
     /// Returns an ICMPv6 Packet Too Big to write back to TUN when the packet
@@ -131,108 +116,6 @@ impl RoutingRuntime {
 
         self.send_session_payload(dest_key, wrap_session_traffic(packet));
         None
-    }
-
-    /// Handle a Traffic packet received from a peer.
-    pub fn handle_incoming_traffic(
-        &self,
-        from: PublicKey,
-        traffic: Traffic,
-        incoming_tx: &mpsc::UnboundedSender<Vec<u8>>,
-    ) {
-        debug!(
-            from = %hex::encode(&from.as_bytes()[..8]),
-            source = %hex::encode(&traffic.source.as_bytes()[..8]),
-            dest = %hex::encode(&traffic.dest.as_bytes()[..8]),
-            our_key = %hex::encode(&self.core.public_key().as_bytes()[..8]),
-            payload_len = traffic.payload.len(),
-            is_for_us = (traffic.dest == *self.core.public_key()),
-            "Processing incoming traffic packet"
-        );
-
-        if traffic.dest == *self.core.public_key() {
-            {
-                let mut router = self.router.write();
-                router.reset_path_timeout(&from);
-            }
-
-            let sessions = self.core.sessions();
-            match sessions.handle_data(&traffic.source, &traffic.payload) {
-                HandleResult::Received { payload } => {
-                    debug!(
-                        from = %hex::encode(&from.as_bytes()[..8]),
-                        source = %hex::encode(&traffic.source.as_bytes()[..8]),
-                        payload_len = payload.len(),
-                        "Session decrypted payload"
-                    );
-                    match classify_decrypted_payload(&payload) {
-                        DecryptedPayload::Proto(proto) => {
-                            if let Some(reply) =
-                                self.core.handle_session_proto(&traffic.source, proto)
-                            {
-                                self.send_session_payload(traffic.source, reply);
-                            }
-                        }
-                        DecryptedPayload::Traffic(ipv6) => {
-                            if let Err(e) = incoming_tx.send(ipv6.to_vec()) {
-                                debug!(error = %e, "Failed to deliver decrypted packet to TUN channel");
-                            }
-                        }
-                        DecryptedPayload::Empty | DecryptedPayload::Unknown => {
-                            trace!("Ignoring empty or unknown session payload");
-                        }
-                    }
-                }
-                HandleResult::SendInit { dest, init } => {
-                    match sessions.encrypt_init(&dest, &init) {
-                        Ok(init_data) => self.send_encrypted_payload(dest, init_data),
-                        Err(e) => debug!(
-                            dest = %hex::encode(&dest.as_bytes()[..8]),
-                            error = %e,
-                            "Failed to encrypt session init"
-                        ),
-                    }
-                }
-                HandleResult::SendAck {
-                    dest,
-                    ack,
-                    buffered_data,
-                } => {
-                    match sessions.encrypt_ack(&dest, &ack) {
-                        Ok(ack_data) => self.send_encrypted_payload(dest, ack_data),
-                        Err(e) => debug!(
-                            dest = %hex::encode(&dest.as_bytes()[..8]),
-                            error = %e,
-                            "Failed to encrypt session ack"
-                        ),
-                    }
-                    if let Some(buf) = buffered_data {
-                        self.send_session_payload(dest, buf);
-                    }
-                }
-                HandleResult::SendBuffered { dest, data } => {
-                    debug!(
-                        from = %hex::encode(&from.as_bytes()[..8]),
-                        dest = %hex::encode(&dest.as_bytes()[..8]),
-                        "Session buffered data, sending back"
-                    );
-                    self.send_session_payload(dest, data);
-                }
-                HandleResult::Ignored => {
-                    debug!(
-                        from = %hex::encode(&from.as_bytes()[..8]),
-                        "Ignored traffic packet (possibly dummy or out of sequence)"
-                    );
-                }
-                HandleResult::Error => {
-                    debug!(from = %hex::encode(&from.as_bytes()[..8]), "Error handling traffic packet");
-                }
-            }
-            return;
-        }
-
-        // Forward traffic towards destination
-        self.forward_traffic(traffic);
     }
 
     /// Handle a PathLookup packet.
@@ -480,6 +363,7 @@ fn current_epoch_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
     use yggdrasil_routing::{RoutingBloom, WireBloom};
     use yggdrasil_types::PrivateKey;
     use yggdrasil_wire::{WireDecode, WireEncode};
