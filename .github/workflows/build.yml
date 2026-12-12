@@ -200,6 +200,23 @@ jobs:
           build-args: |
             TARGETARCH=arm64
 
+  minimum-rust:
+    name: Check declared Rust version
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the locked workspace on its minimum toolchain
+        shell: pwsh
+        run: |
+          $metadata = (cargo metadata --locked --no-deps --format-version 1) | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object { $_.name -eq 'yggdrasil' }).rust_version
+          if (-not $version) { throw "Missing rust-version" }
+          rustup toolchain install "$version" --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$version" check --locked --workspace --all-targets --all-features
+
   test:
     name: Test on ${{ matrix.os }} (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
