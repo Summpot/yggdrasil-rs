@@ -65,6 +65,7 @@ pub(super) async fn start(
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         loop {
             interval.tick().await;
+            maintenance.core().sessions().cleanup_pending();
             maintenance.maintenance_tick().await;
         }
     });

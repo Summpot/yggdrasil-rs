@@ -25,7 +25,7 @@ type Session = Arc<RwLock<SessionInfo>>;
 // A peer has either a single replaceable message or an active session.
 // The map lock protects promotion. Established peers have independent locks.
 enum PeerSession {
-    Pending(Box<SessionBuffer>),
+    Pending(Box<Pending>),
     Active(Session),
 }
 
@@ -33,16 +33,34 @@ impl PeerSession {
     fn holds(&self, session: &Session) -> bool {
         matches!(self, Self::Active(current) if Arc::ptr_eq(session, current))
     }
+}
 
-    fn pending() -> Self {
+// Retries share one Init until its keys expire. A write close to that
+// deadline still deserves a full timeout to receive the corresponding Ack.
+struct Pending {
+    buffer: SessionBuffer,
+    last_write: Instant,
+}
+
+impl Pending {
+    fn new() -> Self {
         let (current_pub, current_priv) = box_crypto::generate_keypair();
         let (next_pub, next_priv) = box_crypto::generate_keypair();
-        Self::Pending(Box::new(SessionBuffer::new(
-            current_pub,
-            current_priv,
-            next_pub,
-            next_priv,
-        )))
+        let buffer = SessionBuffer::new(current_pub, current_priv, next_pub, next_priv);
+        Self {
+            last_write: buffer.created_at,
+            buffer,
+        }
+    }
+
+    fn write(&mut self, msg: Vec<u8>) -> SessionInit {
+        // Lost Acks leave the receiver rejecting our old sequence forever.
+        if self.buffer.is_expired(SESSION_TIMEOUT) {
+            *self = Self::new();
+        }
+        self.last_write = Instant::now();
+        self.buffer.data = Some(msg);
+        self.buffer.init.clone()
     }
 }
 
@@ -102,7 +120,7 @@ impl SessionManager {
         init: &SessionInit,
     ) -> (Session, Option<SessionBuffer>) {
         let buffer = match peers.remove(pub_key) {
-            Some(PeerSession::Pending(buf)) => Some(*buf),
+            Some(PeerSession::Pending(pending)) => Some(pending.buffer),
             _ => None,
         };
         let info =
@@ -321,8 +339,9 @@ impl SessionManager {
                 return result;
             }
             let mut peers = self.peers.write();
-            let PeerSession::Pending(buf) =
-                peers.entry(to_key).or_insert_with(PeerSession::pending)
+            let PeerSession::Pending(buf) = peers
+                .entry(to_key)
+                .or_insert_with(|| PeerSession::Pending(Box::new(Pending::new())))
             else {
                 // A concurrent handshake completed while acquiring the map.
                 continue;
@@ -332,10 +351,9 @@ impl SessionManager {
                 msg_len = msg.len(),
                 "Session: No session exists, buffering and sending Init"
             );
-            buf.data = Some(msg);
             return WriteResult::NeedInit {
                 dest: to_key,
-                init: buf.init.clone(),
+                init: buf.write(msg),
             };
         }
     }
@@ -398,10 +416,19 @@ impl SessionManager {
         ack.encrypt(&self.secret_ed, dest, &self.group_auth)
     }
 
-    /// Clean up expired sessions and buffers.
+    /// Release pending messages after a full timeout without writes.
+    /// Leaves active sessions, including their replay protection, intact.
+    pub fn cleanup_pending(&self) {
+        self.peers.write().retain(|_, state| {
+            !matches!(state, PeerSession::Pending(pending) if pending.last_write.elapsed() > SESSION_TIMEOUT)
+        });
+    }
+
+    /// Clean up expired sessions and buffers. Explicit cleanup measures
+    /// pending age from creation of the Init, including across retries.
     pub fn cleanup(&self) {
         self.peers.write().retain(|_, state| {
-            !matches!(state, PeerSession::Pending(buf) if buf.is_expired(SESSION_TIMEOUT))
+            !matches!(state, PeerSession::Pending(pending) if pending.buffer.is_expired(SESSION_TIMEOUT))
         });
         for (key, session) in self.active_sessions() {
             let info = session.read();
@@ -522,5 +549,109 @@ mod tests {
             assert_eq!(old.read().tx, 0);
             assert_eq!(new.read().tx, 1);
         });
+    }
+
+    fn age_pending(manager: &SessionManager, key: &PublicKey, idle: bool) {
+        let mut peers = manager.peers.write();
+        let Some(PeerSession::Pending(pending)) = peers.get_mut(key) else {
+            panic!("missing pending handshake")
+        };
+        let elapsed = SESSION_TIMEOUT + Duration::from_secs(1);
+        pending.buffer.created_at -= elapsed;
+        if idle {
+            pending.last_write -= elapsed;
+        }
+    }
+
+    #[test]
+    fn pending_maintenance_releases_idle_data_but_keeps_new_writes_and_replay_state() {
+        let manager = SessionManager::new(SecretKey::generate());
+        let idle = SecretKey::generate().public_key();
+        let fresh = SecretKey::generate().public_key();
+        let peer = SecretKey::generate().public_key();
+        for key in [idle, fresh] {
+            manager.write_to(key, vec![42]);
+        }
+        age_pending(&manager, &idle, true);
+        age_pending(&manager, &fresh, false);
+        let init = SessionInit::new(&Default::default(), &Default::default(), 0);
+        assert!(matches!(
+            manager.handle_init(&peer, &init),
+            HandleResult::SendAck { .. }
+        ));
+        let active = manager.get_session(&peer).unwrap();
+        active.write().last_activity -= SESSION_TIMEOUT + Duration::from_secs(1);
+
+        manager.cleanup_pending();
+        assert!(!manager.peers.read().contains_key(&idle));
+        assert!(manager.peers.read().contains_key(&fresh));
+        assert!(matches!(
+            manager.handle_init(&peer, &init),
+            HandleResult::Ignored
+        ));
+        // Explicit library cleanup still expires buffers by creation time.
+        manager.cleanup();
+        assert!(manager.peers.read().is_empty());
+    }
+
+    #[test]
+    fn a_late_ack_does_not_release_an_abandoned_message() {
+        let a = SecretKey::generate();
+        let b = SecretKey::generate();
+        let (alice, bob) = (a.public_key(), b.public_key());
+        let sender = SessionManager::new(a);
+        let receiver = SessionManager::new(b);
+        let WriteResult::NeedInit { init, .. } = sender.write_to(bob, vec![9]) else {
+            panic!()
+        };
+        let frame = sender.encrypt_init(&bob, &init).unwrap();
+        let HandleResult::SendAck { ack, .. } = receiver.handle_data(&alice, &frame) else {
+            panic!()
+        };
+        age_pending(&sender, &bob, true);
+        sender.cleanup_pending();
+        let frame = receiver.encrypt_ack(&alice, &ack).unwrap();
+        assert!(matches!(
+            sender.handle_data(&bob, &frame),
+            HandleResult::Ignored
+        ));
+    }
+
+    #[test]
+    fn continuous_writes_can_recover_after_the_first_ack_is_lost() {
+        let a = SecretKey::generate();
+        let b = SecretKey::generate();
+        let (alice, bob) = (a.public_key(), b.public_key());
+        let sender = SessionManager::new(a);
+        let receiver = SessionManager::new(b);
+        let send = |byte| {
+            let WriteResult::NeedInit { init, .. } = sender.write_to(bob, vec![byte]) else {
+                panic!()
+            };
+            let frame = sender.encrypt_init(&bob, &init).unwrap();
+            (init, receiver.handle_data(&alice, &frame))
+        };
+        let (first, ack) = send(1);
+        assert!(matches!(ack, HandleResult::SendAck { .. })); // dropped
+        assert!(matches!(send(2).1, HandleResult::Ignored));
+        age_pending(&sender, &bob, false);
+        let (next, reply) = send(3);
+        assert!(next.seq > first.seq);
+        assert_ne!(next.current, first.current);
+        assert_ne!(next.next, first.next);
+        let HandleResult::SendAck { ack, .. } = reply else {
+            panic!()
+        };
+        let frame = receiver.encrypt_ack(&alice, &ack).unwrap();
+        let HandleResult::SendBuffered { data, .. } = sender.handle_data(&bob, &frame) else {
+            panic!()
+        };
+        assert_eq!(data, [3]);
+        let WriteResult::Send { data } = sender.write_to(bob, data) else {
+            panic!()
+        };
+        assert!(
+            matches!(receiver.handle_data(&alice, &data), HandleResult::Received { payload } if payload == [3])
+        );
     }
 }
