@@ -3,7 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use http::header::SEC_WEBSOCKET_PROTOCOL;
 use tokio_tungstenite::tungstenite::handshake::server::{
     Callback, ErrorResponse, Request, Response,
@@ -27,7 +27,7 @@ const MAX_HTTP_HEAD: usize = 8192;
 
 /// Return the complete header separately from any early WebSocket data.
 /// Tungstenite rejects trailing bytes in its final HTTP handshake read.
-async fn read_http_head<S>(stream: &mut S) -> Result<(Bytes, Bytes), LinkError>
+async fn read_http_head<S>(stream: &mut S) -> Result<(BytesMut, BytesMut), LinkError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -42,7 +42,7 @@ where
         }
         if let Some(offset) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
             let head = buf.split_to(start + offset + 4);
-            return Ok((head.freeze(), buf.freeze()));
+            return Ok((head, buf));
         }
     }
     Err(LinkError::Protocol("HTTP headers too large".to_string()))
@@ -50,8 +50,10 @@ where
 
 /// Replay the HTTP upgrade and any read-ahead before continuing on the stream.
 pub struct PrefixedStream<S> {
-    head: Bytes,
-    read_ahead: Bytes,
+    // Retain the split buffers directly. Bytes would change the public
+    // stream's auto traits through its internal atomic pointer.
+    head: BytesMut,
+    read_ahead: BytesMut,
     inner: S,
 }
 
@@ -65,7 +67,8 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S>
         for part in [&mut this.head, &mut this.read_ahead] {
             if !part.is_empty() {
                 let n = part.len().min(buf.remaining());
-                buf.put_slice(&part.split_to(n));
+                buf.put_slice(&part[..n]);
+                bytes::Buf::advance(part, n);
                 return Poll::Ready(Ok(()));
             }
         }
