@@ -183,7 +183,38 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   and an exclusive link. Eight concurrent starts shared one identity.
   Test this run's artifact before publishing debug tags. Both the prior
   container test package and its test target were absent.
-- [ ] Review release input handling, archive and image consumers.
+- [x] Validate tags before file or shell use. Archive Unix executables
+  with mode 0755. Share image packaging and assemble the current digests
+  without changing job identities or permissions. Ran actionlint, local
+  matrix and archive checks and simulated three release tag variants.
+- [x] Tie delayed transport setup to both startup and listener identity.
+  Keep concurrent control queues independent within a batch. Each stream
+  retains its order. A blocked required send still delays batch completion.
+- [x] Retain active session identity across lock waits. A busy session
+  used to block writes to unrelated peers. Both concurrency tests passed
+  100 times per OS. Verify zero sequences, unsigned key rollover, replay
+  and simultaneous acknowledgments. Install advertised keys before
+  deriving secrets. For 60 buffered promotions on Windows in a debug
+  build, median time fell from 80.915 to 39.398 ms over 27 samples each.
+- [x] Discard idle pending messages in the daemon maintenance loop. Renew
+  a stalled handshake on the first write after SESSION_TIMEOUT. A real
+  dropped-Ack simulation failed after 61 seconds before the change and
+  delivered the latest message afterwards, including writes every 5 s.
+  Explicit library cleanup still uses creation time. Do not automatically
+  remove established sessions without a plan to retain anti-replay state.
+- [x] Separate annotated HJSON from parsing. Keep the generated sample
+  byte-compatible apart from random keys. Escape credentials, string
+  values and interface names. Continue to omit PrivateKeyPath and
+  LogLookups in this sample only. Redact credential and plaintext fields
+  in configuration and session diagnostics.
+- [x] Verify multicast identity during peering. The mismatch test failed
+  before the fix and passed 30 times per OS after it. Keep the advertised
+  IPv6 scope and the original admin URI. Bound background connection
+  setup by the default 30 s link timeout. Four stalled accepts and six
+  outbound attempts were still open after 36 s before. All ten closed
+  at about 30 s and the six configured peers retried at about 32 s.
+  Directly managed library streams keep their own deadlines.
+- [ ] Review diagnostics, source interfaces and transport handling.
 - [ ] Review remaining lint diagnostics and high-risk runtime changes.
 - [ ] Recheck workspace, CLI, platform-specific coverage and public API.
 
@@ -231,11 +262,34 @@ Rerun with `python3 tests/linux_mesh.py --transport tcp` after
 this script. Use `--dialer <binary>` to compare builds. No host route,
 external peer or privileged service is needed.
 
+Additional local integration runs used temporary fixtures in the same
+isolation. At `3be0c5c` three Rust nodes covered six key orders on five
+transports. The relay had no end-to-end session and all 480 echoes returned.
+The paired Rust and vendored Go TCP runs passed 144/144 echoes after waiting
+for address readiness. Six 67-second idle tests all recovered. Two original
+Rust processes needed forced shutdown. Go removed its idle session and
+both Rust builds retained theirs. With scoped proxy exclusions, no-password
+interoperability included TLS, WS, QUIC, Unix, multicast and a Rust WSS
+listener. Go does not offer a WSS listener. At `55113f1` 32 SOCKS and
+TLS through SOCKS fixture combinations passed 384/384 echoes, including eight
+mixed with the original binary. The proxy only forwarded to the test peer.
+
 ## Compatibility decisions
 
 The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
 Existing Rust peers use BLAKE2b-512 over password followed by public key.
 Keep Rust bytes stable pending a negotiated compatibility plan.
+
+All four Rust/Go TCP attempts with a non-empty peering password were
+rejected, including the original Rust binary in both roles. This is
+separate from end-to-end GroupPassword.
+
+The original Rust and Go network listeners do not enforce a URI key pin.
+Unix listeners in Rust do. A network listener policy change needs review.
+For outbound connections the configured or discovered keys are checked.
+The Rust admin client sends `name` and reads one JSON line. Go uses
+`request` and may pretty-print the response. Keep the existing Rust
+contract and avoid automatically replaying mutations.
 
 Preserve the observed double `/64/64` suffix, distinct CLI precedence rules,
 permissive legacy PEM reader and existing peer admission policy. Changing these
@@ -246,3 +300,7 @@ Generating a key during image build would reuse it across containers.
 The entrypoint and health command passed with real binaries and BusyBox in
 isolated filesystems. The Docker engine, image build, hosted CI and registry
 have not run locally.
+
+The release job has read-only contents permission. Confirm permission to
+edit releases and the tag policy for build metadata before changing either.
+Local tests cover archive names and dry runs only.
