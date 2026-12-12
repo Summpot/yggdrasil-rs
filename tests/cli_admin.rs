@@ -31,8 +31,19 @@ async fn invoke(args: &[&str], expected: Value, response: Value) -> Output {
             .unwrap();
     };
     tokio::time::timeout(Duration::from_secs(10), async {
-        let (output, ()) = tokio::join!(child.output(), serve);
-        output.unwrap()
+        let output = child.output();
+        tokio::pin!(output);
+        tokio::select! {
+            () = serve => output.await.unwrap(),
+            result = &mut output => {
+                let output = result.unwrap();
+                panic!(
+                    "{args:?} exited before the response ({}): {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
     })
     .await
     .unwrap_or_else(|_| panic!("timed out for {args:?}"))
