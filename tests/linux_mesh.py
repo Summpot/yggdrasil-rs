@@ -78,8 +78,10 @@ class Node:
 
     def check(self, remote):
         for size in (56, 1452):  # ICMPv6 and IPv6 add 48 bytes.
+            # iputils treats -c as a reply count with -w and may retransmit.
+            # Wait up to five seconds for the one packet we actually sent.
             output(*self.ns, "ping", "-6", "-I", self.identity["address"], "-s", str(size),
-                   "-c", "1", "-w", "5", remote.identity["address"])
+                   "-c", "1", "-W", "5", remote.identity["address"])
         key = remote.identity["key"]
         if key not in self.admin("get-node-info", key):
             raise AssertionError("Unexpected nodeinfo response")
