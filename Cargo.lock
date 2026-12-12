@@ -3408,7 +3408,6 @@ dependencies = [
  "comfy-table",
  "dashmap",
  "hex",
- "libc",
  "parking_lot",
  "rustls",
  "serde",

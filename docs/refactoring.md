@@ -43,7 +43,14 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
 - [x] Declare the OS randomness feature at its use in types. Standalone Linux
   checks previously failed in address, config, multicast, tun, types and wire.
   CI checks each crate with its own default features.
-- [ ] Consolidate key export and defaults.
+- [x] Centralize the Ed25519 seed layout and PEM handling. With the original
+  executable, 133 PEM comparisons matched. Reversed delimiters previously
+  panicked and now yield a configuration error. Use the existing locked
+  zeroize and subtle primitives for key cleanup and comparison.
+- [x] Keep direct SalsaBox and precomputed NaCl paths distinct. Both work
+  together for generated keypairs. The existing raw-byte vector yields
+  different ciphertext, now pinned for each path.
+- [ ] Consolidate platform defaults and discovery configuration.
 - [x] Give the wire crate ownership of varints, packet tags and peering
   digests. Pin existing signed and encrypted bytes, truncation and tamper
   handling. Keep the public session enum and link version imports.
@@ -60,7 +67,12 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
 - [x] Share filesystem socket binding. Reject a regular file or symlink at
   an endpoint that was previously unlinked. Still use a trusted parent
   directory. The metadata check and unlink are separate operations.
-- [ ] Isolate admin CLI changes and compare help, requests and output.
+- [x] Isolate admin CLI and service installation inputs. Test emitted service
+  arguments through Clap and protect existing config files during creation.
+- [x] Share config output while keeping legacy input and action precedence.
+  The Windows executables matched on 42 help/error probes and 70 config
+  probes, masking generated random keys only. Run CLI tests with
+  `cargo test --locked -p yggdrasil --test cli_admin --test cli_config`.
 - [ ] Isolate link, routing, discovery and TUN changes from daemon orchestration.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
 

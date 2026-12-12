@@ -45,9 +45,6 @@ rustls.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc.workspace = true
-
 [workspace]
 resolver = "2"
 members = [
@@ -145,7 +142,6 @@ tun-rs = { version = "2.7", features = ["async"] }
 comfy-table = "7.2"
 service-manager = "0.8"
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
-libc = "0.2"
 
 [profile.dev]
 opt-level = 0

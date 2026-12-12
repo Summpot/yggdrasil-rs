@@ -2,8 +2,6 @@
 use comfy_table::Table;
 use yggdrasil::admin::responses;
 
-use crate::utils::{format_bytes, format_duration};
-
 pub(super) fn list(table: &mut Table, list: responses::ListResponse) {
     table.set_header(vec!["Command", "Arguments", "Description"]);
 
@@ -97,5 +95,37 @@ pub(super) fn get_tun(table: &mut Table, tun: responses::GetTUNResponse) {
     if tun.enabled {
         table.add_row(vec!["Interface name:", &tun.name]);
         table.add_row(vec!["MTU:", &tun.mtu.to_string()]);
+    }
+}
+
+/// Format duration in seconds to human-readable string
+fn format_duration(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+
+    if hours > 0 {
+        format!("{}h{}m{}s", hours, minutes, secs)
+    } else if minutes > 0 {
+        format!("{}m{}s", minutes, secs)
+    } else {
+        format!("{}s", secs)
+    }
+}
+
+/// Format bytes to human-readable string
+fn format_bytes(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+
+    if bytes >= GB {
+        format!("{:.2} GB", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.2} MB", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.2} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{} B", bytes)
     }
 }

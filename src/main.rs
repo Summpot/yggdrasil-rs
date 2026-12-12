@@ -7,21 +7,21 @@ mod admin_commands;
 mod cli;
 mod routing;
 mod service;
-mod utils;
+mod compat;
+mod config_commands;
 
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::Layer;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
 use tokio::sync::{broadcast, mpsc};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-use yggdrasil::{AdminServer, Core, MulticastInterfaceState, NodeConfig, VERSION};
+use yggdrasil::{AdminServer, Core, MulticastInterfaceState, NodeConfig};
 use yggdrasil_config::get_defaults;
 use yggdrasil_link::link::endpoint_for_log;
 use yggdrasil_link::{LinkType, Links, LinksListenerFactory};
@@ -38,7 +38,7 @@ fn main() -> ExitCode {
 
     // Check for compat mode first (before setting up logging)
     if let Some(Commands::Compat { args }) = &cli.command {
-        return run_compat_mode(args);
+        return compat::run(args);
     }
 
     // Install the ring crypto provider for rustls
@@ -111,16 +111,7 @@ fn run(cli: Cli) -> Result<()> {
             if_mtu,
             autoconf,
         }) => cmd_run(config, stdin, admin_listen, if_name, if_mtu, autoconf),
-        Some(Commands::GenerateConfig { json }) => cmd_generate_config(json),
-        Some(Commands::GenerateKeys) => cmd_generate_keys(),
-        Some(Commands::Info {
-            config,
-            address,
-            subnet,
-            public_key,
-        }) => cmd_info(config, address, subnet, public_key),
-        Some(Commands::NormalizeConfig { config, json }) => cmd_normalize_config(config, json),
-        Some(Commands::ExportKey { config }) => cmd_export_key(config),
+        Some(Commands::Config(command)) => command.run(),
         Some(Commands::Admin(command)) => command.run(&cli.endpoint),
         Some(Commands::Service { action }) => service::handle_service_command(action),
         Some(Commands::Compat { .. }) => unreachable!(), // Handled above
@@ -142,23 +133,7 @@ fn cmd_run(
     if_mtu_override: Option<u64>,
     autoconf: bool,
 ) -> Result<()> {
-    let mut config = if autoconf {
-        NodeConfig::generate()
-    } else if let Some(ref path) = config_path {
-        let data = std::fs::read(path)
-            .with_context(|| format!("Failed to read config file: {:?}", path))?;
-        NodeConfig::from_hjson(&data)?
-    } else if use_stdin || !utils::atty::is(utils::atty::Stream::Stdin) {
-        let mut data = Vec::new();
-        std::io::stdin().read_to_end(&mut data)?;
-        if !data.is_empty() {
-            NodeConfig::from_hjson(&data)?
-        } else {
-            NodeConfig::generate()
-        }
-    } else {
-        NodeConfig::generate()
-    };
+    let mut config = config_commands::input::for_run(config_path, use_stdin, autoconf)?;
 
     // Apply command-line overrides
     if let Some(admin_listen) = admin_listen_override {
@@ -172,7 +147,7 @@ fn cmd_run(
     }
 
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async { run_daemon(config).await })
+    rt.block_on(run_daemon(config))
 }
 
 async fn run_daemon(config: NodeConfig) -> Result<()> {
@@ -909,283 +884,4 @@ async fn tun_write_loop(tun: Arc<TunAdapter>, mut rx: mpsc::UnboundedReceiver<Ve
         }
     }
     tracing::debug!("TUN write loop exited");
-}
-
-fn cmd_generate_config(json_output: bool) -> Result<()> {
-    let config = NodeConfig::generate();
-    let output = if json_output {
-        serde_json::to_string_pretty(&config)?
-    } else {
-        config.to_hjson_with_comments()?
-    };
-    println!("{}", output);
-    Ok(())
-}
-
-fn cmd_generate_keys() -> Result<()> {
-    let private_key = yggdrasil_types::PrivateKey::generate();
-    let public_key = private_key.public_key();
-    let address =
-        yggdrasil_address::addr_for_key(&public_key).context("Failed to derive address")?;
-    let subnet =
-        yggdrasil_address::subnet_for_key(&public_key).context("Failed to derive subnet")?;
-
-    println!("Private key: {}", hex::encode(private_key.as_bytes()));
-    println!("Public key:  {}", hex::encode(public_key.as_bytes()));
-    println!("Address:     {}", address);
-    println!("Subnet:      {}/64", subnet);
-    Ok(())
-}
-
-fn cmd_info(
-    config_path: Option<PathBuf>,
-    address: bool,
-    subnet: bool,
-    public_key: bool,
-) -> Result<()> {
-    let config = utils::load_config(config_path)?;
-    let private_key = config.get_private_key()?;
-    let pub_key = private_key.public_key();
-
-    let show_all = !address && !subnet && !public_key;
-
-    if address || show_all {
-        let addr = yggdrasil_address::addr_for_key(&pub_key).context("Failed to derive address")?;
-        if show_all {
-            println!("Address: {}", addr);
-        } else {
-            println!("{}", addr);
-        }
-    }
-
-    if subnet || show_all {
-        let sub = yggdrasil_address::subnet_for_key(&pub_key).context("Failed to derive subnet")?;
-        if show_all {
-            println!("Subnet:  {}/64", sub);
-        } else {
-            println!("{}/64", sub);
-        }
-    }
-
-    if public_key || show_all {
-        if show_all {
-            println!("Public key: {}", hex::encode(pub_key.as_bytes()));
-        } else {
-            println!("{}", hex::encode(pub_key.as_bytes()));
-        }
-    }
-
-    Ok(())
-}
-
-fn cmd_normalize_config(config_path: Option<PathBuf>, json_output: bool) -> Result<()> {
-    let config = utils::load_config(config_path)?;
-    let output = if json_output {
-        serde_json::to_string_pretty(&config)?
-    } else {
-        config.to_hjson()?
-    };
-    println!("{}", output);
-    Ok(())
-}
-
-fn cmd_export_key(config_path: Option<PathBuf>) -> Result<()> {
-    cmd_export_key_from_config(&utils::load_config(config_path)?)
-}
-
-fn cmd_export_key_from_config(config: &NodeConfig) -> Result<()> {
-    print!("{}", config.private_key_pem()?);
-    Ok(())
-}
-
-fn run_compat_mode(args: &[String]) -> ExitCode {
-    // Parse yggdrasil-go style arguments
-    let mut genconf = false;
-    let mut useconf = false;
-    let mut useconffile: Option<String> = None;
-    let mut normaliseconf = false;
-    let mut exportkey = false;
-    let mut json = false;
-    let mut autoconf = false;
-    let mut version = false;
-    let mut getaddr = false;
-    let mut getsnet = false;
-    let mut getpkey = false;
-    let mut loglevel = "info".to_string();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-genconf" | "--genconf" => genconf = true,
-            "-useconf" | "--useconf" => useconf = true,
-            "-useconffile" | "--useconffile" => {
-                i += 1;
-                if i < args.len() {
-                    useconffile = Some(args[i].clone());
-                }
-            }
-            "-normaliseconf" | "--normaliseconf" => normaliseconf = true,
-            "-exportkey" | "--exportkey" => exportkey = true,
-            "-json" | "--json" => json = true,
-            "-autoconf" | "--autoconf" => autoconf = true,
-            "-version" | "--version" => version = true,
-            "-logto" | "--logto" => {
-                i += 1;
-                // Consume argument but ignore it
-            }
-            "-address" | "--address" => getaddr = true,
-            "-subnet" | "--subnet" => getsnet = true,
-            "-publickey" | "--publickey" => getpkey = true,
-            "-loglevel" | "--loglevel" => {
-                i += 1;
-                if i < args.len() {
-                    loglevel = args[i].clone();
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-
-    // Handle version first
-    if version {
-        println!("Build name: yggdrasil");
-        println!("Build version: {}", VERSION);
-        return ExitCode::SUCCESS;
-    }
-
-    // Generate config
-    if genconf {
-        let config = NodeConfig::generate();
-        let output = if json {
-            serde_json::to_string_pretty(&config).unwrap()
-        } else {
-            config.to_hjson_with_comments().unwrap()
-        };
-        println!("{}", output);
-        return ExitCode::SUCCESS;
-    }
-
-    // Load config if needed
-    let config = if useconf {
-        let mut data = Vec::new();
-        if std::io::stdin().read_to_end(&mut data).is_err() {
-            eprintln!("Failed to read config from stdin");
-            return ExitCode::FAILURE;
-        }
-        match NodeConfig::from_hjson(&data) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Failed to parse config: {}", e);
-                return ExitCode::FAILURE;
-            }
-        }
-    } else if let Some(ref path) = useconffile {
-        match std::fs::read(path) {
-            Ok(data) => match NodeConfig::from_hjson(&data) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("Failed to parse config: {}", e);
-                    return ExitCode::FAILURE;
-                }
-            },
-            Err(e) => {
-                eprintln!("Failed to read config file: {}", e);
-                return ExitCode::FAILURE;
-            }
-        }
-    } else if autoconf {
-        NodeConfig::generate()
-    } else if getaddr || getsnet || getpkey || normaliseconf || exportkey {
-        eprintln!("Error: You need to specify some config data using -useconf or -useconffile.");
-        return ExitCode::FAILURE;
-    } else {
-        // Show usage
-        println!("Usage:");
-        println!("  -genconf           Generate a new configuration");
-        println!("  -useconf           Read configuration from stdin");
-        println!("  -useconffile PATH  Read configuration from file");
-        println!("  -normaliseconf     Normalize configuration");
-        println!("  -exportkey         Export private key in PEM format");
-        println!("  -json              Output in JSON format");
-        println!("  -autoconf          Use automatic configuration");
-        println!("  -version           Show version");
-        println!("  -address           Show IPv6 address");
-        println!("  -subnet            Show IPv6 subnet");
-        println!("  -publickey         Show public key");
-        return ExitCode::SUCCESS;
-    };
-
-    // Get keys
-    let private_key = match config.get_private_key() {
-        Ok(k) => k,
-        Err(e) => {
-            eprintln!("Failed to get private key: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let public_key = private_key.public_key();
-
-    // Handle info commands
-    if getaddr {
-        if let Some(addr) = yggdrasil_address::addr_for_key(&public_key) {
-            println!("{}", addr);
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if getsnet {
-        if let Some(subnet) = yggdrasil_address::subnet_for_key(&public_key) {
-            println!("{}/64", subnet);
-        }
-        return ExitCode::SUCCESS;
-    }
-
-    if getpkey {
-        println!("{}", hex::encode(public_key.as_bytes()));
-        return ExitCode::SUCCESS;
-    }
-
-    if normaliseconf {
-        let output = if json {
-            serde_json::to_string_pretty(&config).unwrap()
-        } else {
-            config.to_hjson().unwrap()
-        };
-        println!("{}", output);
-        return ExitCode::SUCCESS;
-    }
-
-    if exportkey {
-        match cmd_export_key_from_config(&config) {
-            Ok(()) => return ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("Failed to export key: {}", e);
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-
-    // Run daemon
-    let filter = format!("{},yggdrasil_multicast::multicast=trace", loglevel);
-    let _ = tracing_subscriber::registry()
-        .with(tracing_subscriber::fmt::layer())
-        .with(tracing_subscriber::EnvFilter::new(&filter))
-        .try_init();
-
-    let rt = match tokio::runtime::Runtime::new() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("Failed to create runtime: {}", e);
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match rt.block_on(run_daemon(config)) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("Error: {:#}", e);
-            ExitCode::FAILURE
-        }
-    }
 }

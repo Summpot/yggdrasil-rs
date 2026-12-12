@@ -114,3 +114,66 @@ fn normalization_and_invalid_config_keep_mode_specific_behavior() {
         );
     }
 }
+
+#[test]
+fn legacy_flags_preserve_priority_and_ignored_values() {
+    let version = run(&["compat", "-genconf", "--version", "-useconf"], "");
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap(),
+        format!(
+            "Build name: yggdrasil\nBuild version: {}\n",
+            yggdrasil::VERSION
+        )
+    );
+    assert_eq!(
+        output(&[
+            "compat",
+            "-logto",
+            "-version",
+            "-unknown",
+            "-exportkey",
+            "-normaliseconf",
+            "-publickey",
+            "--useconf"
+        ]),
+        format!("{}\n", &KEY[64..])
+    );
+    assert_eq!(
+        output(&[
+            "compat",
+            "-useconffile",
+            "unused",
+            "-autoconf",
+            "--useconf",
+            "--exportkey"
+        ]),
+        output(&["exportkey"])
+    );
+    let missing = run(&["compat", "-publickey", "-useconffile"], "");
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(
+        missing.stderr,
+        b"Error: You need to specify some config data using -useconf or -useconffile.\n"
+    );
+    let usage = run(&["compat", "-unrecognized"], "");
+    assert!(usage.status.success());
+    assert!(usage.stdout.starts_with(b"Usage:\n"));
+}
+
+#[test]
+fn generated_configs_are_readable_in_both_modes() {
+    for args in [
+        &["generate-config"][..],
+        &["genconf", "--json"],
+        &["compat", "-genconf"],
+        &["compat", "-genconf", "-json"],
+    ] {
+        let output = run(args, "");
+        assert!(output.status.success());
+        let config = yggdrasil::NodeConfig::from_hjson(&output.stdout).unwrap();
+        assert_eq!(config.if_mtu, 65535);
+        assert!(config.get_private_key().is_ok());
+        assert!(config.admin_listen.is_empty());
+    }
+}

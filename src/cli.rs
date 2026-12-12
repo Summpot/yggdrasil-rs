@@ -85,57 +85,8 @@ pub enum Commands {
         autoconf: bool,
     },
 
-    /// Generate a new configuration
-    #[command(alias = "genconf")]
-    GenerateConfig {
-        /// Output as JSON instead of HJSON
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-
-    /// Generate a new key pair
-    #[command(alias = "genkeys")]
-    GenerateKeys,
-
-    /// Show node information from config
-    #[command(alias = "nodeinfo")]
-    Info {
-        /// Configuration file to extract info from
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
-
-        /// Show IPv6 address
-        #[arg(short = 'a', long)]
-        address: bool,
-
-        /// Show IPv6 subnet
-        #[arg(short = 's', long)]
-        subnet: bool,
-
-        /// Show public key
-        #[arg(short = 'p', long = "public-key", alias = "publickey")]
-        public_key: bool,
-    },
-
-    /// Normalize/validate a configuration file
-    #[command(alias = "normaliseconf")]
-    NormalizeConfig {
-        /// Configuration file to normalize
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
-
-        /// Output as JSON instead of HJSON
-        #[arg(short = 'j', long)]
-        json: bool,
-    },
-
-    /// Export private key in PEM format
-    #[command(alias = "exportkey")]
-    ExportKey {
-        /// Configuration file to export from
-        #[arg(short = 'c', long)]
-        config: Option<PathBuf>,
-    },
+    #[command(flatten)]
+    Config(crate::config_commands::ConfigCommand),
 
     #[command(flatten)]
     Admin(crate::admin_commands::AdminCommand),
