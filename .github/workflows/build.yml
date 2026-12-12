@@ -277,30 +277,12 @@ jobs:
             cargo check --locked --all-targets --manifest-path "$manifest"
           done
 
-      - name: Run tests (non-Unix)
-        if: runner.os == 'Windows'
+      - name: Test the locked workspace
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
           CI: "true"
-        shell: pwsh
-        run: |
-          # Windows GitHub Actions runners have admin privileges by default
-          # Run all workspace tests except container_integration_test (runs in separate job)
-          cargo test --workspace --all-features --exclude steam-p2p-basic --exclude steam-p2p-link --exclude steam-p2p-two-nodes -- --test-threads=1 --skip container_integration_test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          sccache --show-stats
+        run: cargo test --workspace --locked --all-features --no-fail-fast -- --test-threads=1
 
-      - name: Run tests (Unix)
-        if: runner.os != 'Windows'
-        env:
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
-          CI: "true"
-        run: |
-          # Build tests first without sudo
-          cargo test --workspace --no-run --all-features --exclude steam-p2p-basic --exclude steam-p2p-link --exclude steam-p2p-two-nodes
-          # Run tests with sudo for TUN device access
-          # Skip container_integration_test as it runs in a separate job
-          sudo -E env "PATH=$PATH" cargo test --workspace --all-features --exclude steam-p2p-basic --exclude steam-p2p-link --exclude steam-p2p-two-nodes -- --test-threads=1 --skip container_integration_test
-          sccache --show-stats
+      - name: Report compiler cache statistics
+        run: sccache --show-stats

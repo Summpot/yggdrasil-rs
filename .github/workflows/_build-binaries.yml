@@ -124,9 +124,10 @@ jobs:
         env:
           RUSTC_WRAPPER: sccache
           SCCACHE_GHA_ENABLED: "true"
-        run: |
-          cargo build --workspace --exclude steam-p2p-basic --exclude steam-p2p-link --exclude steam-p2p-two-nodes --release --target ${{ matrix.target }}
-          sccache --show-stats
+        run: cargo build --locked --workspace --release --target ${{ matrix.target }}
+
+      - name: Report compiler cache statistics
+        run: sccache --show-stats
 
       - name: Prepare artifacts
         uses: actions/github-script@v7
@@ -142,31 +143,12 @@ jobs:
             // Create artifacts directory
             fs.mkdirSync('artifacts', { recursive: true });
             
-            // Determine binary extension
             const isWindows = target.includes('windows');
-            const ext = isWindows ? '.exe' : '';
-            
-            // List of binaries to include
-            const binaries = ['yggdrasil'];
-            
-            for (const binary of binaries) {
-              const binaryName = binary + ext;
-              const srcBinary = path.join(basePath, binaryName);
-              const destBinary = path.join('artifacts', binaryName);
-              
-              if (fs.existsSync(srcBinary)) {
-                fs.copyFileSync(srcBinary, destBinary);
-                console.log(`Copied ${srcBinary} to ${destBinary}`);
-                
-                // Make executable on non-Windows
-                if (!isWindows) {
-                  fs.chmodSync(destBinary, 0o755);
-                }
-              } else {
-                console.log(`Warning: ${srcBinary} not found`);
-              }
-            }
-            
+            const binary = isWindows ? 'yggdrasil.exe' : 'yggdrasil';
+            const dest = path.join('artifacts', binary);
+            fs.copyFileSync(path.join(basePath, binary), dest);
+            if (!isWindows) fs.chmodSync(dest, 0o755);
+
             // Copy documentation if requested
             if (includeDocs) {
               for (const doc of ['README.md', 'LICENSE']) {
@@ -182,6 +164,7 @@ jobs:
         with:
           name: ${{ inputs.artifact-prefix }}${{ matrix.artifact_name }}
           path: artifacts/
+          if-no-files-found: error
           retention-days: 30
 
       - name: Set outputs
