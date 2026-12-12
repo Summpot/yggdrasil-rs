@@ -44,7 +44,7 @@ pub enum AdminServerError {
 }
 
 /// Admin socket request format.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AdminRequest {
     #[serde(alias = "name", alias = "request")]
     pub name: String,
@@ -54,8 +54,17 @@ pub struct AdminRequest {
     pub keepalive: bool,
 }
 
+impl std::fmt::Debug for AdminRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminRequest")
+            .field("name", &self.name)
+            .field("keepalive", &self.keepalive)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Admin socket response format.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct AdminResponse {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -65,11 +74,28 @@ pub struct AdminResponse {
     pub response: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Serialize)]
+impl std::fmt::Debug for AdminResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminResponse")
+            .field("status", &self.status)
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Serialize)]
 pub struct AdminRequestEcho {
     pub request: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for AdminRequestEcho {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminRequestEcho")
+            .field("request", &self.request)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AdminResponse {

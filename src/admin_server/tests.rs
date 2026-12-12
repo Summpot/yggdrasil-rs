@@ -391,3 +391,35 @@ async fn get_nodeinfo_remote_roundtrip_via_send_callback() {
     let hex_key = hex::encode(remote_key.as_bytes());
     assert_eq!(body[hex_key]["name"], "remote");
 }
+
+#[test]
+fn debug_omits_secrets_while_the_client_and_server_keep_the_wire_values() {
+    use crate::admin::{self, responses::GetPeersResponse};
+    use serde_json::{from_value, json, to_value};
+
+    let uri = "socks://login:proxy-secret@127.0.0.1:1080/local.invalid:1?password=peer-secret";
+    let outgoing = admin::AdminRequest {
+        name: "addPeer".into(),
+        arguments: Some(json!({"uri":uri})),
+    };
+    let received: AdminRequest = from_value(to_value(&outgoing).unwrap()).unwrap();
+    let response = AdminResponse::new(
+        AdminRequestEcho {
+            request: received.name.clone(),
+            arguments: received.arguments.clone(),
+        },
+        Ok(json!({"peers":[{"remote":uri,"up":true}]})),
+    );
+    let encoded = to_value(&response).unwrap();
+    let reply: admin::AdminResponse = from_value(encoded.clone()).unwrap();
+    let body: GetPeersResponse = from_value(reply.response.clone().unwrap()).unwrap();
+    let debug = format!(
+        "{outgoing:?} {received:?} {response:?} {:?} {reply:?} {body:?}",
+        response.request
+    );
+    assert!(debug.contains("addPeer"));
+    assert!(!debug.contains("proxy-secret"));
+    assert!(!debug.contains("peer-secret"));
+    assert_eq!(encoded["request"]["arguments"]["uri"], uri);
+    assert_eq!(body.peers[0].uri, uri);
+}

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct PeerEntry {
     #[serde(default, rename = "remote")]
     pub uri: String,
@@ -33,6 +33,18 @@ pub struct PeerEntry {
     pub last_error: String,
     #[serde(default)]
     pub last_error_time: f64,
+}
+
+impl std::fmt::Debug for PeerEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerEntry")
+            .field("public_key", &self.public_key)
+            .field("up", &self.up)
+            .field("inbound", &self.inbound)
+            .field("port", &self.port)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]

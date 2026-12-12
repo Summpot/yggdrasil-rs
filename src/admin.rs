@@ -42,21 +42,37 @@ pub enum AdminError {
 }
 
 /// Admin socket request.
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct AdminRequest {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arguments: Option<serde_json::Value>,
 }
 
+impl std::fmt::Debug for AdminRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminRequest")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Admin socket response.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AdminResponse {
     pub status: String,
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
     pub response: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for AdminResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminResponse")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Admin client for communicating with a running Yggdrasil node.
