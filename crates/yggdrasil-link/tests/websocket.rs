@@ -134,3 +134,48 @@ async fn standalone_adapter_uses_the_complete_ygg_ws_client_handshake() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn the_first_masked_message_can_arrive_with_the_http_upgrade() {
+    use tokio::io::{AsyncReadExt, duplex};
+    use yggdrasil_link::websocket::accept_ygg_websocket_or_health;
+    let headers = b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: AAECAwQFBgcICQoLDA0ODw==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: old, ygg-ws\r\n\r\n";
+    let frame = [0x82, 0x82, 1, 2, 3, 4, b'o' ^ 1, b'k' ^ 2];
+    let all = [headers.as_slice(), frame.as_slice()].concat();
+    let (mut client, server) = duplex(16384);
+    client.write_all(&all).await.unwrap();
+    client.shutdown().await.unwrap();
+    let mut ws = accept_ygg_websocket_or_health(server)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut payload = [0; 2];
+    ws.read_exact(&mut payload).await.unwrap();
+    assert_eq!(&payload, b"ok");
+}
+
+#[tokio::test]
+async fn health_request_limit_includes_the_final_header_delimiter() {
+    use tokio::io::{AsyncReadExt, duplex};
+    use yggdrasil_link::{LinkError, websocket::accept_ygg_websocket_or_health};
+    for size in [8192, 8193] {
+        let mut message = b"GET /healthz?test=1 HTTP/1.1\r\nX-Test: ".to_vec();
+        message.resize(size - 4, b'x');
+        message.extend_from_slice(b"\r\n\r\n");
+        let (mut client, server) = duplex(16384);
+        client.write_all(&message).await.unwrap();
+        client.shutdown().await.unwrap();
+        let response = accept_ygg_websocket_or_health(server).await;
+        if size == 8192 {
+            assert!(response.unwrap().is_none());
+            let mut bytes = Vec::new();
+            client.read_to_end(&mut bytes).await.unwrap();
+            assert!(bytes.starts_with(b"HTTP/1.1 200 OK"));
+            assert!(bytes.ends_with(b"\r\n\r\nOK"));
+        } else {
+            assert!(
+                matches!(response,Err(LinkError::Protocol(message)) if message=="HTTP headers too large")
+            );
+        }
+    }
+}

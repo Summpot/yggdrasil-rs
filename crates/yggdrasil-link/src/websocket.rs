@@ -3,7 +3,7 @@
 //! Supports both plain WebSocket (ws://) and WebSocket Secure (wss://) protocols.
 //! This provides firewall-friendly connections and browser compatibility.
 
-use std::io::{self, Cursor};
+use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,7 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use bytes::{Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -255,26 +256,35 @@ fn is_health_request(head: &[u8]) -> bool {
     path == "/health" || path == "/healthz"
 }
 
-async fn read_http_head<S>(stream: &mut S) -> Result<Vec<u8>, LinkError>
+const MAX_HTTP_HEAD: usize = 8192;
+
+/// Return the complete header separately from any early WebSocket data.
+/// Tungstenite rejects trailing bytes in its final HTTP handshake read.
+async fn read_http_head<S>(stream: &mut S) -> Result<(Bytes, Bytes), LinkError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
     use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    let mut byte = [0u8; 1];
-    while buf.len() < 8192 {
-        stream.read_exact(&mut byte).await.map_err(LinkError::Io)?;
-        buf.push(byte[0]);
-        if buf.ends_with(b"\r\n\r\n") {
-            return Ok(buf);
+    let mut reader = stream.take(MAX_HTTP_HEAD as u64);
+    let mut buf = BytesMut::with_capacity(1024);
+    while buf.len() < MAX_HTTP_HEAD {
+        // The delimiter can straddle two reads. Revisit only its possible prefix.
+        let start = buf.len().saturating_sub(3);
+        if reader.read_buf(&mut buf).await? == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "early eof").into());
+        }
+        if let Some(offset) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = buf.split_to(start + offset + 4);
+            return Ok((head.freeze(), buf.freeze()));
         }
     }
     Err(LinkError::Protocol("HTTP headers too large".to_string()))
 }
 
-/// Replay already-read HTTP bytes then continue on `inner`.
+/// Replay the HTTP upgrade and any read-ahead before continuing on the stream.
 pub struct PrefixedStream<S> {
-    prefix: Cursor<Vec<u8>>,
+    head: Bytes,
+    read_ahead: Bytes,
     inner: S,
 }
 
@@ -285,11 +295,14 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S>
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if (this.prefix.position() as usize) < this.prefix.get_ref().len() {
-            Pin::new(&mut this.prefix).poll_read(cx, buf)
-        } else {
-            Pin::new(&mut this.inner).poll_read(cx, buf)
+        for part in [&mut this.head, &mut this.read_ahead] {
+            if !part.is_empty() {
+                let n = part.len().min(buf.remaining());
+                buf.put_slice(&part.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
         }
+        Pin::new(&mut this.inner).poll_read(cx, buf)
     }
 }
 
@@ -321,7 +334,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    let head = read_http_head(&mut stream).await?;
+    let (head, read_ahead) = read_http_head(&mut stream).await?;
     if is_health_request(&head) {
         stream
             .write_all(HEALTH_RESPONSE)
@@ -331,7 +344,8 @@ where
         return Ok(None);
     }
     let chained = PrefixedStream {
-        prefix: Cursor::new(head),
+        head,
+        read_ahead,
         inner: stream,
     };
     accept_ygg_websocket(chained).await.map(Some)
@@ -371,4 +385,63 @@ where
         .await
         .map_err(|e| LinkError::Protocol(format!("WebSocket accept failed: {e}")))?;
     Ok(crate::stream::WsByteStream::new(ws))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    struct CountReads<'a> {
+        data: &'a [u8],
+        calls: usize,
+    }
+    impl AsyncRead for CountReads<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.calls += 1;
+            Pin::new(&mut self.data).poll_read(cx, buf)
+        }
+    }
+
+    #[tokio::test]
+    async fn delimiter_split_and_early_eof() {
+        use tokio::io::AsyncReadExt;
+        let head = b"GET /health HTTP/1.1\r\n\r\n";
+        for n in 1..=3 {
+            let (first, rest) = head.split_at(head.len() - n);
+            let tail = [rest, b"extra"].concat();
+            let mut stream = first.chain(tail.as_slice());
+            let (header, extra) = read_http_head(&mut stream).await.unwrap();
+            assert_eq!(&header[..], head);
+            assert_eq!(&extra[..], b"extra");
+            let mut partial = first;
+            assert!(matches!(read_http_head(&mut partial).await,
+                Err(LinkError::Io(error)) if error.kind()==io::ErrorKind::UnexpectedEof));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_buffered_header_does_not_require_one_read_per_byte() {
+        let head = format!(
+            "GET /health HTTP/1.1\r\nX-Test: {}\r\n\r\n",
+            "x".repeat(4096)
+        );
+        let mut stream = CountReads {
+            data: head.as_bytes(),
+            calls: 0,
+        };
+        let (header, extra) = read_http_head(&mut stream).await.unwrap();
+        assert_eq!(header, head);
+        assert!(extra.is_empty());
+        assert!(
+            stream.calls <= 8,
+            "{} reads for {} bytes",
+            stream.calls,
+            head.len()
+        );
+    }
 }
