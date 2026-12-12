@@ -1,5 +1,7 @@
 //! ICMPv6 helpers matching yggdrasil-go `src/ipv6rwc/icmpv6.go`.
 
+use crate::ipv6::{HEADER_LEN, Ipv6Packet};
+
 /// ICMPv6 Packet Too Big (RFC 4443 type 2).
 pub const ICMPV6_PACKET_TOO_BIG: u8 = 2;
 /// IPv6 next-header value for ICMPv6.
@@ -11,21 +13,17 @@ pub const IPV6_NEXT_HEADER_ICMPV6: u8 = 58;
 /// `mtu`. Up to 512 bytes of the original packet are copied as the invoking
 /// body, matching Go `ipv6rwc`.
 pub fn packet_too_big(original: &[u8], mtu: u32) -> Option<Vec<u8>> {
-    if original.len() < 40 || original[0] >> 4 != 6 {
-        return None;
-    }
-    let src = &original[8..24];
-    let dst = &original[24..40];
+    let header = Ipv6Packet::parse(original)?;
     let invoke_len = original.len().min(512);
     let icmp_len = 8 + invoke_len;
-    let mut packet = vec![0u8; 40 + icmp_len];
+    let mut packet = vec![0u8; HEADER_LEN + icmp_len];
 
     packet[0] = 0x60;
     packet[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
     packet[6] = IPV6_NEXT_HEADER_ICMPV6;
     packet[7] = 255;
-    packet[8..24].copy_from_slice(dst);
-    packet[24..40].copy_from_slice(src);
+    packet[8..24].copy_from_slice(&header.destination().octets());
+    packet[24..HEADER_LEN].copy_from_slice(&header.source().octets());
 
     packet[40] = ICMPV6_PACKET_TOO_BIG;
     packet[41] = 0;

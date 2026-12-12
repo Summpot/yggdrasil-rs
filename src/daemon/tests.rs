@@ -92,7 +92,7 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
     let (outbound, _incoming_a) = peers::start(&mut tasks, &ca, Arc::clone(&a), vec![])
         .await
         .unwrap();
-    let (inbound, _incoming_b) = peers::start(&mut tasks, &cb, Arc::clone(&b), vec![])
+    let (inbound, mut incoming_b) = peers::start(&mut tasks, &cb, Arc::clone(&b), vec![])
         .await
         .unwrap();
     let admin = yggdrasil::AdminServer::new("none", Arc::clone(&bob));
@@ -116,6 +116,15 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
         while !ready(&a) || !ready(&b) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let mut raw = [0; 40];
+        raw[0] = 0x6a;
+        raw[6] = 59; // No Next Header
+        raw[7] = 64;
+        raw[8..24].copy_from_slice(alice.address().as_bytes());
+        raw[24..40].copy_from_slice(bob.address().as_bytes());
+        a.send_ipv6(yggdrasil::Ipv6Packet::parse(&raw).unwrap());
+        assert_eq!(incoming_b.recv().await.unwrap(), raw);
+
         assert_eq!(
             alice.request_remote_nodeinfo(remote).await.unwrap(),
             bob.node_info()
@@ -141,6 +150,7 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
                     .any(|p| p == key.as_bytes())
             );
         }
+        assert!(incoming_b.try_recv().is_err(), "proto packet reached TUN");
         let port_a = outbound.get_links()[0].info.peer_port;
         let port_b = inbound.get_links()[0].info.peer_port;
         assert!(a.is_current(&remote, port_a));
