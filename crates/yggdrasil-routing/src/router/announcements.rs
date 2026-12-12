@@ -76,11 +76,11 @@ impl Router {
                 sig: ann.sig,
             },
         );
-        for (peer, sent) in &mut self.sent {
-            if Some(peer) == from {
-                sent.insert(ann.key);
+        for (peer, state) in &mut self.controls {
+            if Some(peer) == from || *peer == ann.key {
+                state.pending.remove(&ann.key);
             } else {
-                sent.remove(&ann.key);
+                state.pending.insert(ann.key);
             }
         }
         true
@@ -91,15 +91,15 @@ impl Router {
     pub fn collect_announcements(&mut self) -> Vec<(PublicKey, RouterAnnounce)> {
         let mut out = Vec::new();
 
-        for (peer, sent_set) in self.sent.iter_mut() {
-            for (key, info) in self.infos.iter() {
-                if peer == key {
-                    // Don't send a node its own announcement
-                    continue;
-                }
-
-                if sent_set.insert(*key) {
-                    out.push((*peer, info.get_announce(*key)));
+        for (&peer, state) in &mut self.controls {
+            if state.pending.is_empty() {
+                continue;
+            }
+            // Release the potentially large initial snapshot after dispatch.
+            // A superseded entry is represented only by its key.
+            for key in std::mem::take(&mut state.pending) {
+                if let Some(info) = self.infos.get(&key) {
+                    out.push((peer, info.get_announce(key)));
                 }
             }
         }

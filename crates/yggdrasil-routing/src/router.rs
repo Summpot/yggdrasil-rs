@@ -2,19 +2,19 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use yggdrasil_address::{self, Address};
-use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature, WireError};
-use yggdrasil_wire::{PathNotify, RouterSigReq, RouterSigRes, Traffic, WireDecode, WireEncode};
+use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, WireError};
+use yggdrasil_wire::{PathNotify, Traffic, WireDecode, WireEncode};
 
 use crate::bloom::{BloomManager, RoutingBloom, WireBloom};
 use crate::config::{RouterCallbacks, RouterConfig};
 use crate::pathfinder::Pathfinder;
-use crate::peer::{PeerInfo, PeerManager};
+use crate::peer::PeerManager;
 use crate::types::RouterInfo;
 
 mod announcements;
+mod control;
 
 /// The main router struct.
 pub struct Router {
@@ -32,12 +32,8 @@ pub struct Router {
     pathfinder: Pathfinder,
     /// Router info by public key
     infos: HashMap<PublicKey, RouterInfo>,
-    /// Pending signature requests
-    requests: HashMap<PublicKey, RouterSigReq>,
-    /// Received signature responses
-    responses: HashMap<PublicKey, RouterSigRes>,
-    /// What we've sent to each peer
-    sent: HashMap<PublicKey, HashSet<PublicKey>>,
+    /// Control exchanges belong to the peer, independent of individual ports.
+    controls: HashMap<PublicKey, control::PeerControl>,
     /// Whether we should try to become root (stage 1)
     do_root1: bool,
     /// Whether we should try to become root (stage 2)
@@ -70,9 +66,7 @@ impl Router {
             blooms,
             pathfinder: Pathfinder::new(config),
             infos: HashMap::new(),
-            requests: HashMap::new(),
-            responses: HashMap::new(),
-            sent: HashMap::new(),
+            controls: HashMap::new(),
             do_root1: false,
             do_root2: true, // Start by trying to become root
             pending_blooms: Vec::new(),
@@ -87,32 +81,6 @@ impl Router {
     /// Apply the configured bloom/key transformation.
     pub fn transform_key(&self, key: &PublicKey) -> PublicKey {
         self.blooms.transform_key(key)
-    }
-
-    /// Add a peer to the router with an explicit port assignment.
-    pub fn add_peer_with_port(&mut self, key: PublicKey, port: PeerPort, priority: u8) -> PeerInfo {
-        let (info, displaced) = self.peers.insert_connection(key, port, priority);
-        if let Some(old) = displaced {
-            self.retire_if_disconnected(&old);
-        }
-
-        // Initialize tracking structures
-        if !self.sent.contains_key(&key) {
-            self.sent.insert(key, HashSet::new());
-            self.blooms.add_peer(key);
-        }
-
-        // Create and send a signature request
-        let req = self.new_sig_req();
-        self.requests.insert(key, req);
-
-        info
-    }
-
-    /// Add a peer to the router, allocating a port automatically.
-    pub fn add_peer(&mut self, key: PublicKey, priority: u8) -> PeerInfo {
-        let port = self.peers.allocate_port(&key);
-        self.add_peer_with_port(key, port, priority)
     }
 
     /// Determine whether we should send a lookup for the given destination
@@ -171,73 +139,6 @@ impl Router {
     /// Mark a path as broken in the pathfinder state.
     pub fn mark_path_broken(&mut self, dest: &PublicKey) {
         self.pathfinder.mark_broken(dest);
-    }
-
-    /// Remove a peer from the router.
-    pub fn remove_peer(&mut self, key: &PublicKey, port: PeerPort) {
-        if self.peers.remove_peer(key, port) {
-            self.retire_if_disconnected(key);
-        }
-    }
-
-    fn retire_if_disconnected(&mut self, key: &PublicKey) {
-        if self.peers.is_connected(key) {
-            return;
-        }
-        self.sent.remove(key);
-        self.requests.remove(key);
-        self.responses.remove(key);
-        self.blooms.remove_peer(key);
-        self.pending_blooms.retain(|(peer, _)| peer != key);
-    }
-
-    /// Create a new signature request.
-    fn new_sig_req(&self) -> RouterSigReq {
-        let seq = self
-            .infos
-            .get(&self.public_key)
-            .map(|i| i.sig_res.req.seq + 1)
-            .unwrap_or(1);
-
-        // Generate a cryptographically secure random nonce
-        use rand::RngCore;
-        let mut nonce_bytes = [0u8; 8];
-        rand::rng().fill_bytes(&mut nonce_bytes);
-        let nonce = u64::from_be_bytes(nonce_bytes);
-
-        RouterSigReq::new(seq, nonce)
-    }
-
-    /// Handle a signature request using the legacy local-first field order.
-    /// Live peer replies use [`RouterSigRes::signed`] with the requester first.
-    pub fn handle_sig_request(&self, peer_key: &PublicKey, req: &RouterSigReq) -> RouterSigRes {
-        let port = self
-            .peers
-            .get_by_key(peer_key)
-            .and_then(|peers| peers.values().next())
-            .map(|p| p.port)
-            .unwrap_or(0);
-
-        let mut res = RouterSigRes {
-            req: req.clone(),
-            port,
-            psig: Signature::default(),
-        };
-
-        // Sign the response
-        let msg = res.bytes_for_sig(&self.public_key, peer_key);
-        res.psig = self.private_key.sign(&msg);
-
-        res
-    }
-
-    /// Handle a signature response from a peer.
-    pub fn handle_sig_response(&mut self, peer_key: &PublicKey, res: &RouterSigRes, rtt: Duration) {
-        if self.requests.get(peer_key) != Some(&res.req) || !res.check(&self.public_key, peer_key) {
-            return;
-        }
-        self.responses.insert(*peer_key, res.clone());
-        self.peers.update_latency(peer_key, rtt);
     }
 
     /// Get the ancestry path to the root for a key.
@@ -472,11 +373,6 @@ impl Router {
         self.pathfinder.reset_timeout(key);
     }
 
-    /// List all pending signature requests (for dispatch to peers).
-    pub fn pending_requests(&self) -> Vec<(PublicKey, RouterSigReq)> {
-        self.requests.iter().map(|(k, v)| (*k, v.clone())).collect()
-    }
-
     /// Perform maintenance tasks.
     pub fn do_maintenance(&mut self) {
         self.do_root2 = self.do_root2 || self.do_root1;
@@ -615,8 +511,8 @@ impl Router {
         }
 
         // Check if any peer offers a better root/parent.
-        for &pk in self.responses.keys() {
-            if !self.infos.contains_key(&pk) {
+        for (&pk, peer) in &self.controls {
+            if peer.response.is_none() || !self.infos.contains_key(&pk) {
                 continue;
             }
 
@@ -672,7 +568,11 @@ impl Router {
         if self.do_root1 || self.do_root2 || current_parent != best_parent {
             if best_root != self.public_key {
                 // Try to use the response from best_parent
-                if let Some(res) = self.responses.get(&best_parent).cloned() {
+                if let Some(res) = self
+                    .controls
+                    .get(&best_parent)
+                    .and_then(|p| p.response.clone())
+                {
                     if self.use_response(&best_parent, &res) {
                         self.do_root1 = false;
                         self.do_root2 = false;
@@ -689,17 +589,6 @@ impl Router {
             } else if !self.do_root1 {
                 self.do_root1 = true;
             }
-        }
-    }
-
-    /// Send signature requests to all peers.
-    fn send_requests(&mut self) {
-        self.requests.clear();
-        self.responses.clear();
-
-        let req = self.new_sig_req();
-        for (&key, _) in self.peers.iter() {
-            self.requests.insert(key, req.clone());
         }
     }
 }
@@ -754,70 +643,6 @@ mod tests {
         let ancestry = router.get_ancestry(&router.public_key);
         assert_eq!(ancestry.len(), 1);
         assert_eq!(ancestry[0], router.public_key);
-    }
-
-    #[test]
-    fn test_nonce_generation_is_random() {
-        let key = PrivateKey::generate();
-        let config = RouterConfig::default();
-        let callbacks = Arc::new(DefaultCallbacks);
-
-        let router = Router::new(key, config, callbacks);
-
-        // Generate multiple nonces and verify they are different
-        let nonce1 = router.new_sig_req().nonce;
-        let nonce2 = router.new_sig_req().nonce;
-        let nonce3 = router.new_sig_req().nonce;
-
-        // All nonces should be non-zero and different from each other
-        assert_ne!(nonce1, 0, "Nonce should not be zero");
-        assert_ne!(nonce2, 0, "Nonce should not be zero");
-        assert_ne!(nonce3, 0, "Nonce should not be zero");
-        assert_ne!(nonce1, nonce2, "Nonces should be different");
-        assert_ne!(nonce2, nonce3, "Nonces should be different");
-        assert_ne!(nonce1, nonce3, "Nonces should be different");
-    }
-
-    #[test]
-    fn only_authenticated_responses_for_the_pending_request_update_all_peer_links() {
-        let local = PrivateKey::generate();
-        let remote = PrivateKey::generate();
-        let peer = remote.public_key();
-        let mut router = Router::new(local, RouterConfig::default(), Arc::new(DefaultCallbacks));
-        let other = PrivateKey::generate().public_key();
-        router.add_peer_with_port(other, 3, 0);
-        router.add_peer_with_port(peer, 1, 0);
-        router.add_peer_with_port(peer, 2, 0);
-        let (_, req) = router
-            .pending_requests()
-            .into_iter()
-            .find(|(key, _)| *key == peer)
-            .unwrap();
-        let rtt = Duration::from_millis(9);
-
-        let wrong_nonce = RouterSigReq::new(req.seq, req.nonce ^ 1);
-        let stale = RouterSigRes::signed(wrong_nonce, 4, router.public_key(), &remote);
-        let forged =
-            RouterSigRes::signed(req.clone(), 4, router.public_key(), &PrivateKey::generate());
-        for rejected in [stale, forged] {
-            router.handle_sig_response(&peer, &rejected, rtt);
-            for port in 1..=3 {
-                assert_eq!(
-                    router.peers.get_by_port(port).unwrap().latency,
-                    crate::UNKNOWN_LATENCY
-                );
-            }
-        }
-
-        let valid = RouterSigRes::signed(req, 4, router.public_key(), &remote);
-        router.handle_sig_response(&peer, &valid, rtt);
-        for port in 1..=2 {
-            assert_eq!(router.peers.get_by_port(port).unwrap().latency, rtt * 2);
-        }
-        assert_eq!(
-            router.peers.get_by_port(3).unwrap().latency,
-            crate::UNKNOWN_LATENCY
-        );
     }
 
     #[test]

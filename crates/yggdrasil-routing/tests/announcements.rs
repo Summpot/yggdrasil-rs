@@ -119,3 +119,40 @@ fn losing_a_confirmed_parent_waits_one_tick_and_then_reannounces_self() {
     assert_eq!(new.sig_res.port, 0);
     assert_eq!(new.sig_res.req.seq, res.req.seq + 1);
 }
+
+#[test]
+fn queued_changes_coalesce_without_echoing_the_latest_relay_or_subject() {
+    let mut r = router(PrivateKey::generate());
+    let a = PrivateKey::generate().public_key();
+    let b = PrivateKey::generate().public_key();
+    let node = PrivateKey::generate();
+    let key = node.public_key();
+    for peer in [a, b, key] {
+        r.add_peer(peer, 0);
+    }
+    let first = announcement(&node, &node, 5, 6);
+    let latest = announcement(&node, &node, 6, 7);
+    assert!(r.handle_announce(&a, &first));
+    assert!(r.handle_announce(&b, &latest));
+    assert!(!r.handle_announce(&a, &first));
+    assert_eq!(one_update(&mut r, a), latest);
+
+    // Another stream for an existing peer shares its announcement history.
+    r.add_peer_with_port(a, 10, 0);
+    assert!(r.collect_announcements().is_empty());
+
+    // A new peer must receive the latest version even if it previously relayed it.
+    let late = PrivateKey::generate().public_key();
+    let port = r.add_peer(late, 0).port;
+    assert_eq!(one_update(&mut r, late), latest);
+    let next = announcement(&node, &node, 7, 8);
+    assert!(r.handle_announce(&late, &next));
+    r.remove_peer(&late, port);
+    r.add_peer_with_port(late, port, 0);
+    let updates = r.collect_announcements();
+    assert_eq!(updates.len(), 3);
+    for peer in [a, b, late] {
+        assert!(updates.contains(&(peer, next.clone())));
+    }
+    assert!(r.collect_announcements().is_empty());
+}
