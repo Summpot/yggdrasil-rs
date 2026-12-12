@@ -586,12 +586,13 @@ impl Links {
         origin: Option<&str>,
     ) -> Result<PublicKey, LinkError> {
         let uri = &endpoint.raw;
+        let target = endpoint.websocket_uri();
         let addr = endpoint.resolve()?;
         let (tcp, remote_addr, local_addr) = dial_tcp_on(addr, sintf).await?;
         let protocol = if secure { "wss" } else { "ws" };
         if secure {
             let tls = wrap_client_tls(tcp, None).await?;
-            let ws = connect_ygg_websocket(tls, uri, origin).await?;
+            let ws = connect_ygg_websocket(tls, &target, origin).await?;
             self.adopt_stream(
                 ws,
                 uri.to_string(),
@@ -606,7 +607,7 @@ impl Links {
             )
             .await
         } else {
-            let ws = connect_ygg_websocket(tcp, uri, origin).await?;
+            let ws = connect_ygg_websocket(tcp, &target, origin).await?;
             self.adopt_stream(
                 ws,
                 uri.to_string(),

@@ -138,3 +138,61 @@ async fn interface_peers_do_not_require_a_multithread_runtime() {
     a.stop();
     b.stop();
 }
+
+#[tokio::test]
+async fn every_network_dialer_checks_the_remote_key_before_publication() {
+    for scheme in ["tcp", "tls", "ws", "wss", "quic"] {
+        let (a, _incoming) = Links::new(PrivateKey::generate());
+        let (b, mut outgoing) = Links::new(PrivateKey::generate());
+        let a = Arc::new(a);
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let port = a
+            .listen_uri(&format!("{scheme}://127.0.0.1:0"))
+            .await
+            .unwrap();
+        let wrong = hex::encode(b.public_key().as_bytes());
+        let uri = format!("{scheme}://127.0.0.1:{port}?key={wrong}");
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            b.connect_uri(&uri, "", LinkType::Persistent, 0, &[]),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(result, Err(LinkError::PinnedKey)),
+            "{scheme}: {result:?}"
+        );
+        assert!(outgoing.try_recv().is_err());
+        assert!(b.get_links().is_empty());
+        a.stop();
+        b.stop();
+    }
+}
+
+#[tokio::test]
+async fn direct_tls_dial_accepts_binary_passwords_without_a_uri_roundtrip() {
+    let (a, mut incoming) = Links::new(PrivateKey::generate());
+    let (b, _outgoing) = Links::new(PrivateKey::generate());
+    let a = Arc::new(a);
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let password = b"\0\xff?&";
+    let mut addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    addr.set_port(a.listen(addr, "if0", password).await.unwrap());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let key = b
+            .connect(addr, "", LinkType::Ephemeral, 6, password)
+            .await
+            .unwrap();
+        assert_eq!(&key, a.public_key());
+        assert_eq!(incoming.recv().await.unwrap().priority, 6);
+        let info = &b.get_links()[0].info;
+        assert_eq!(info.uri, format!("tls://{addr}"));
+        assert_eq!(info.link_type, LinkType::Ephemeral);
+    })
+    .await
+    .unwrap();
+    a.stop();
+    b.stop();
+}
