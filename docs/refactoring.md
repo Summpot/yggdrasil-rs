@@ -44,10 +44,21 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   checks previously failed in address, config, multicast, tun, types and wire.
   CI checks each crate with its own default features.
 - [ ] Consolidate key export and defaults.
-- [ ] Unify wire/session rules and pending response ownership.
+- [x] Give the wire crate ownership of varints, packet tags and peering
+  digests. Pin existing signed and encrypted bytes, truncation and tamper
+  handling. Keep the public session enum and link version imports.
+- [x] Serialize session promotion and pending traffic per peer. One transition
+  advances keys. Explicit wrapping preserves release nonce rollover in debug.
+- [x] Trim unused dependency declarations and scope Tokio features. Recheck
+  crate isolation independently of workspace feature unification.
+- [ ] Consolidate pending remote replies and cancellation.
 - [ ] Separate admin transport, dispatch and response contracts.
 - [ ] Isolate link, routing, discovery and TUN changes from daemon orchestration.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
+
+The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
+Existing Rust peers use BLAKE2b-512 over password followed by public key.
+Keep Rust bytes stable pending a negotiated compatibility plan.
 
 Preserve the observed double `/64/64` suffix, distinct CLI precedence rules,
 permissive legacy PEM reader and existing peer admission policy. Changing these

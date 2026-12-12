@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use blake2::{Blake2b512, Digest};
 use network_interface::{Addr, NetworkInterface, NetworkInterfaceConfig};
 use parking_lot::RwLock;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -17,10 +16,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, trace, warn};
 
 use yggdrasil_types::PublicKey;
+use yggdrasil_wire::peering::{compatible, peering_digest};
 
-use crate::advertisement::{
-    MulticastAdvertisement, PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR,
-};
+use crate::advertisement::MulticastAdvertisement;
 use crate::config::MulticastConfig;
 
 /// Trait for creating TLS listeners.
@@ -288,13 +286,8 @@ impl Multicast {
                     continue;
                 }
 
-                // Compute BLAKE2b hash for password verification
-                let hash = {
-                    let mut hasher = Blake2b512::new();
-                    hasher.update(cfg.password.as_bytes());
-                    hasher.update(self.public_key.as_bytes());
-                    hasher.finalize().to_vec()
-                };
+                let hash =
+                    peering_digest(cfg.password.as_bytes(), self.public_key.as_bytes()).to_vec();
 
                 let info = MulticastInterface {
                     name: iface.name.clone(),
@@ -346,7 +339,7 @@ impl Multicast {
 
             match recv_result {
                 Ok(Ok((n, from))) => {
-                    self.handle_beacon(&buf[..n], from).await;
+                    self.handle_beacon(&buf[..n], from);
                 }
                 Ok(Err(e)) => {
                     trace!("Receive error: {}", e);
@@ -359,7 +352,7 @@ impl Multicast {
     }
 
     /// Handle a received multicast beacon.
-    async fn handle_beacon(&self, data: &[u8], from: SocketAddr) {
+    fn handle_beacon(&self, data: &[u8], from: SocketAddr) {
         let adv = match MulticastAdvertisement::from_bytes(data) {
             Ok(adv) => adv,
             Err(e) => {
@@ -368,18 +361,11 @@ impl Multicast {
             }
         };
 
-        // Check protocol version
-        if adv.major_version != PROTOCOL_VERSION_MAJOR {
+        if !compatible(adv.major_version, adv.minor_version) {
             trace!(
-                "Protocol version mismatch: {} != {}",
-                adv.major_version, PROTOCOL_VERSION_MAJOR
-            );
-            return;
-        }
-        if adv.minor_version != PROTOCOL_VERSION_MINOR {
-            trace!(
-                "Protocol minor version mismatch: {} != {}",
-                adv.minor_version, PROTOCOL_VERSION_MINOR
+                major = adv.major_version,
+                minor = adv.minor_version,
+                "Protocol version mismatch"
             );
             return;
         }
@@ -412,13 +398,7 @@ impl Multicast {
         };
 
         // Verify the password hash
-        let expected_hash = {
-            let mut hasher = Blake2b512::new();
-            hasher.update(&interface.password);
-            hasher.update(&adv.public_key);
-            hasher.finalize().to_vec()
-        };
-
+        let expected_hash = peering_digest(&interface.password, &adv.public_key);
         if adv.hash != expected_hash {
             trace!("Password hash mismatch for peer");
             return;
@@ -632,5 +612,59 @@ mod tests {
         let config = MulticastConfig::default();
         assert!(!config.interfaces.is_empty());
         assert_eq!(config.group_addr, "[ff02::114]:9001");
+    }
+
+    #[test]
+    fn only_matching_version_scope_and_password_emit_discovery_events() {
+        let (mc, mut events) = Multicast::new(PublicKey::default(), MulticastConfig::default());
+        mc.interfaces.write().insert(
+            "test0".into(),
+            MulticastInterface {
+                name: "test0".into(),
+                index: 7,
+                addrs: vec![],
+                beacon: false,
+                listen: true,
+                port: 0,
+                priority: 3,
+                password: b"test".to_vec(),
+                hash: vec![],
+            },
+        );
+        let peer = PublicKey::from_bytes(
+            &hex::decode("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+                .unwrap(),
+        )
+        .unwrap();
+        let hash = hex::decode(concat!(
+            "6e15700cdecca5b9288a158a5d19edd3ef21c38d5d6f59851f687ebe4731a314",
+            "f1b6fd8bf25fdca62f1ff2309f57cde19622734a974c176a14c45f4a350b3178",
+        ))
+        .unwrap();
+        let adv = MulticastAdvertisement::new(&peer, 8888, hash);
+        let bytes = adv.to_bytes();
+        assert_eq!(&bytes[..4], &[0, 0, 0, 5]);
+
+        let send = |data: &[u8], scope| {
+            let addr = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 9001, 0, scope);
+            mc.handle_beacon(data, addr.into());
+        };
+        send(&bytes, 8);
+        send(&bytes[..bytes.len() - 1], 7);
+        for byte in [1, 3, 42] {
+            let mut wrong = bytes.clone();
+            wrong[byte] ^= 1;
+            send(&wrong, 7);
+        }
+        assert!(events.try_recv().is_err());
+        send(&bytes, 7);
+        let event = events.try_recv().unwrap();
+        assert_eq!(event.public_key, peer);
+        assert_eq!(
+            event.addr,
+            SocketAddrV6::new(Ipv6Addr::LOCALHOST, 8888, 0, 7).into()
+        );
+        assert_eq!(event.priority, 3);
+        assert_eq!(event.password, "test");
     }
 }

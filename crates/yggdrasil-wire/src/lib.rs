@@ -7,6 +7,7 @@
 mod encoding;
 mod framing;
 mod packet;
+pub mod peering;
 mod types;
 
 pub use encoding::*;

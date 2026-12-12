@@ -9,6 +9,7 @@ description = "Wire protocol encoding/decoding for the Yggdrasil network"
 
 [dependencies]
 yggdrasil-types.workspace = true
+blake2.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 
 [dev-dependencies]

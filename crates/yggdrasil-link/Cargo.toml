@@ -22,7 +22,6 @@ bytes.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-blake2.workspace = true
 hex.workspace = true
 url.workspace = true
 rcgen.workspace = true

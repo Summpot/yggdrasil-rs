@@ -12,23 +12,12 @@
 
 use std::io;
 
-use blake2::digest::consts::U64;
-use blake2::{Blake2b, Digest};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
+use yggdrasil_types::sizes::{PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
 use yggdrasil_types::{PrivateKey, PublicKey, Signature};
-
-/// Protocol version major - must match for peer compatibility.
-pub const PROTOCOL_VERSION_MAJOR: u16 = 0;
-
-/// Protocol version minor.
-pub const PROTOCOL_VERSION_MINOR: u16 = 5;
-
-/// Ed25519 public key size.
-const PUBLIC_KEY_SIZE: usize = 32;
-
-/// Ed25519 signature size.
-const SIGNATURE_SIZE: usize = 64;
+pub use yggdrasil_wire::peering::{PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR};
+use yggdrasil_wire::peering::{compatible, peering_digest};
 
 /// TLV field types (matching yggdrasil-go).
 const META_VERSION_MAJOR: u16 = 0;
@@ -101,10 +90,9 @@ impl VersionMetadata {
     /// Create metadata with the given public key.
     pub fn with_key(public_key: PublicKey, priority: u8) -> Self {
         Self {
-            major_version: PROTOCOL_VERSION_MAJOR,
-            minor_version: PROTOCOL_VERSION_MINOR,
             public_key,
             priority,
+            ..Self::default()
         }
     }
 
@@ -156,10 +144,7 @@ impl VersionMetadata {
         buf.extend_from_slice(&1u16.to_be_bytes()); // length
         buf.push(self.priority);
 
-        // Compute BLAKE2b-512 hash with password key
-        let hash = self.compute_hash(password)?;
-
-        // Sign the hash
+        let hash = peering_digest(password, self.public_key.as_bytes());
         let signature = private_key.sign(&hash);
         buf.extend_from_slice(signature.as_bytes());
 
@@ -208,10 +193,7 @@ impl VersionMetadata {
         let mut payload = vec![0u8; payload_len];
         reader.read_exact(&mut payload).await?;
 
-        trace!(
-            payload_len = payload_len,
-            "Received handshake payload"
-        );
+        trace!(payload_len = payload_len, "Received handshake payload");
 
         // Extract signature (last 64 bytes)
         let sig_bytes: [u8; SIGNATURE_SIZE] =
@@ -261,7 +243,7 @@ impl VersionMetadata {
         }
 
         // Verify signature
-        let hash = metadata.compute_hash(password)?;
+        let hash = peering_digest(password, metadata.public_key.as_bytes());
         if !metadata.public_key.verify(&hash, &signature) {
             trace!(
                 public_key = %hex::encode(metadata.public_key.as_bytes()),
@@ -281,19 +263,9 @@ impl VersionMetadata {
         Ok(metadata)
     }
 
-    /// Compute BLAKE2b-512 hash of public key with password as key.
-    fn compute_hash(&self, password: &[u8]) -> Result<Vec<u8>, HandshakeError> {
-        // BLAKE2b-512 with password as key
-        let mut hasher = Blake2b::<U64>::new_with_prefix(password);
-        hasher.update(self.public_key.as_bytes());
-        Ok(hasher.finalize().to_vec())
-    }
-
     /// Check if this metadata is compatible with local version.
     pub fn check(&self) -> bool {
-        self.major_version == PROTOCOL_VERSION_MAJOR
-            && self.minor_version == PROTOCOL_VERSION_MINOR
-            && self.public_key.as_bytes().len() == PUBLIC_KEY_SIZE
+        compatible(self.major_version, self.minor_version)
     }
 }
 
@@ -409,5 +381,29 @@ mod tests {
 
         // At least one should fail with incorrect password
         assert!(result_a.unwrap().is_err() || result_b.unwrap().is_err());
+    }
+
+    #[test]
+    fn metadata_preserves_the_signed_peering_digest() {
+        let key = PrivateKey::from_bytes(
+            &hex::decode(concat!(
+                "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let digest = hex::decode(concat!(
+            "6e15700cdecca5b9288a158a5d19edd3ef21c38d5d6f59851f687ebe4731a314",
+            "f1b6fd8bf25fdca62f1ff2309f57cde19622734a974c176a14c45f4a350b3178",
+        ))
+        .unwrap();
+        let mut meta = VersionMetadata::with_key(key.public_key(), 7);
+        assert_eq!((meta.major_version, meta.minor_version), (0, 5));
+        let bytes = meta.encode(&key, b"test").unwrap();
+        assert_eq!(&bytes[..6], b"meta\x00\x75");
+        assert_eq!(&bytes[bytes.len() - 64..], key.sign(&digest).as_bytes());
+        meta.minor_version += 1;
+        assert!(!meta.check());
     }
 }

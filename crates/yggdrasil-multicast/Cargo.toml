@@ -9,11 +9,11 @@ description = "Multicast peer discovery for the Yggdrasil network"
 
 [dependencies]
 yggdrasil-types.workspace = true
+yggdrasil-wire.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
 socket2.workspace = true
 network-interface = "2.0"
 regex.workspace = true
-blake2.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 parking_lot.workspace = true

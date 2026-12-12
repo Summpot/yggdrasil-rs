@@ -3,12 +3,7 @@
 use std::io;
 
 use yggdrasil_types::PublicKey;
-
-/// Protocol version major (must match for peer discovery).
-pub const PROTOCOL_VERSION_MAJOR: u16 = 0;
-
-/// Protocol version minor.
-pub const PROTOCOL_VERSION_MINOR: u16 = 5;
+use yggdrasil_wire::peering::{PROTOCOL_VERSION_MAJOR, PROTOCOL_VERSION_MINOR};
 
 /// Multicast advertisement structure.
 ///
