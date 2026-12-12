@@ -114,3 +114,27 @@ async fn a_url_inside_the_query_cannot_be_mistaken_for_a_scheme() {
         assert!(!result.to_string().contains("redacted"));
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn interface_peers_do_not_require_a_multithread_runtime() {
+    let (a, _incoming) = Links::new(PrivateKey::generate());
+    let (b, _outgoing) = Links::new(PrivateKey::generate());
+    let a = Arc::new(a);
+    a.start().await.unwrap();
+    b.start().await.unwrap();
+    let port = a.listen_uri("tcp://127.0.0.1:0").await.unwrap();
+    let uri = format!("tcp://127.0.0.1:{port}");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        b.connect_uri(&uri, "not/a/device", LinkType::Persistent, 0, &[]),
+    )
+    .await
+    .unwrap();
+    // A failed device bind must never fall through to an unbound dial.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert!(matches!(result, Err(LinkError::Io(_))));
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    assert_eq!(&result.unwrap(), a.public_key());
+    a.stop();
+    b.stop();
+}

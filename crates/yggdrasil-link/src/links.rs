@@ -21,6 +21,9 @@ use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
 mod admission;
 mod incoming;
+mod interface;
+use interface::dial_tcp_on;
+pub use interface::{apply_source_interface, source_interface_bind_needed};
 mod server;
 mod uri;
 pub use server::LinksListenerFactory;
@@ -839,70 +842,6 @@ fn down_persistent_summary(state: &LinkState) -> LinkSummary {
     }
 }
 
-async fn dial_tcp_on(
-    addr: SocketAddr,
-    sintf: &str,
-) -> Result<(TcpStream, SocketAddr, SocketAddr), LinkError> {
-    let stream = if sintf.is_empty() {
-        tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(addr))
-            .await
-            .map_err(|_| LinkError::Timeout)?
-            .map_err(LinkError::Io)?
-    } else {
-        let std_stream = tokio::task::block_in_place(|| bind_and_connect_tcp(addr, sintf))?;
-        std_stream.set_nonblocking(true)?;
-        TcpStream::from_std(std_stream)?
-    };
-    let local_addr = stream.local_addr()?;
-    let remote_addr = stream.peer_addr()?;
-    Ok((stream, remote_addr, local_addr))
-}
-
-/// Apply InterfacePeers source-interface bind. No-op on Windows.
-pub fn apply_source_interface(socket: &socket2::Socket, iface: &str) -> Result<(), LinkError> {
-    if iface.is_empty() {
-        return Ok(());
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        socket
-            .bind_device(Some(iface.as_bytes()))
-            .map_err(LinkError::Io)?;
-        return Ok(());
-    }
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    {
-        let _ = (socket, iface);
-        // Zone/index bind is applied via SocketAddrV6 scope_id at connect time.
-        return Ok(());
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (socket, iface);
-        Ok(())
-    }
-}
-
-fn bind_and_connect_tcp(addr: SocketAddr, sintf: &str) -> Result<std::net::TcpStream, LinkError> {
-    let domain = if addr.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-        .map_err(LinkError::Io)?;
-    apply_source_interface(&socket, sintf)?;
-    socket.set_nonblocking(false).map_err(LinkError::Io)?;
-    let sock_addr = socket2::SockAddr::from(addr);
-    socket.connect(&sock_addr).map_err(LinkError::Io)?;
-    Ok(socket.into())
-}
-
-/// Whether a source-interface bind should be applied (unit coverage of the hook).
-pub fn source_interface_bind_needed(iface: &str) -> bool {
-    !iface.is_empty()
-}
-
 async fn wrap_client_tls(
     stream: TcpStream,
     sni: Option<&str>,
@@ -1225,26 +1164,6 @@ mod tests {
         a.stop();
         b.stop();
         let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn source_interface_bind_hook_covers_unix_and_empty() {
-        assert!(source_interface_bind_needed("eth0"));
-        assert!(!source_interface_bind_needed(""));
-        let domain = socket2::Domain::IPV4;
-        let socket =
-            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-                .unwrap();
-        apply_source_interface(&socket, "").unwrap();
-        #[cfg(unix)]
-        {
-            // Applying a bind on a dummy name must not panic; linux may return an IO error.
-            let _ = apply_source_interface(&socket, "lo");
-        }
-        #[cfg(not(unix))]
-        {
-            apply_source_interface(&socket, "Ethernet").unwrap();
-        }
     }
 
     #[tokio::test]
