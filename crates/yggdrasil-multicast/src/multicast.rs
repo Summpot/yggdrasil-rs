@@ -53,7 +53,7 @@ pub enum MulticastError {
 }
 
 /// Information about a discovered interface.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MulticastInterface {
     /// Interface name.
     pub name: String,
@@ -75,8 +75,22 @@ pub struct MulticastInterface {
     pub hash: Vec<u8>,
 }
 
+impl std::fmt::Debug for MulticastInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MulticastInterface")
+            .field("name", &self.name)
+            .field("index", &self.index)
+            .field("addrs", &self.addrs)
+            .field("beacon", &self.beacon)
+            .field("listen", &self.listen)
+            .field("port", &self.port)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Event emitted when a peer is discovered via multicast.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PeerDiscoveredEvent {
     /// The discovered peer's public key.
     pub public_key: PublicKey,
@@ -88,6 +102,17 @@ pub struct PeerDiscoveredEvent {
     pub priority: u8,
     /// Password for the connection (if any).
     pub password: String,
+}
+
+impl std::fmt::Debug for PeerDiscoveredEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerDiscoveredEvent")
+            .field("public_key", &self.public_key)
+            .field("addr", &self.addr)
+            .field("interface", &self.interface)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
 }
 
 mod announce;

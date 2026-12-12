@@ -12,7 +12,7 @@ use crate::link::PASSWORD;
 pub const MINIMUM_BACKOFF: Duration = Duration::from_secs(5);
 
 /// Parsed query options from a peering or listen URI.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LinkUriOptions {
     pub priority: u8,
     pub password: Vec<u8>,
@@ -21,6 +21,17 @@ pub struct LinkUriOptions {
     pub origin: Option<String>,
     /// Ed25519 keys from `?key=` that the remote must match after handshake.
     pub pinned_keys: Vec<PublicKey>,
+}
+
+impl std::fmt::Debug for LinkUriOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkUriOptions")
+            .field("priority", &self.priority)
+            .field("max_backoff", &self.max_backoff)
+            .field("password_set", &!self.password.is_empty())
+            .field("pinned_keys", &self.pinned_keys)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LinkUriOptions {

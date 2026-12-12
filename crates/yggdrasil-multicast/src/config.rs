@@ -3,7 +3,7 @@
 use regex::Regex;
 
 /// Configuration for a specific multicast interface.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MulticastInterfaceConfig {
     /// Compiled regular expression to match interface names.
     pub regex: Regex,
@@ -17,6 +17,18 @@ pub struct MulticastInterfaceConfig {
     pub priority: u8,
     /// Password for multicast peers.
     pub password: String,
+}
+
+impl std::fmt::Debug for MulticastInterfaceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MulticastInterfaceConfig")
+            .field("regex", &self.regex)
+            .field("beacon", &self.beacon)
+            .field("listen", &self.listen)
+            .field("port", &self.port)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MulticastInterfaceConfig {

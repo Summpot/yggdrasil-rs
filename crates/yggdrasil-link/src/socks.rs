@@ -12,7 +12,7 @@ use url::Url;
 use crate::link::LinkError;
 
 /// Parsed `socks://` / `sockstls://` peering URI.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SocksTarget {
     /// SOCKS5 proxy socket address.
     pub proxy: SocketAddr,
@@ -22,6 +22,16 @@ pub struct SocksTarget {
     pub dest_port: u16,
     /// Optional username/password for method 0x02.
     pub auth: Option<(String, String)>,
+}
+
+impl std::fmt::Debug for SocksTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SocksTarget")
+            .field("proxy", &self.proxy)
+            .field("dest_port", &self.dest_port)
+            .field("authenticated", &self.auth.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parse a `socks://` or `sockstls://` URI.

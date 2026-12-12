@@ -47,7 +47,7 @@ pub enum LinkType {
 }
 
 /// Information about an active link.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LinkInfo {
     /// URI of the peer connection.
     pub uri: String,
@@ -75,6 +75,19 @@ pub struct LinkInfo {
     pub last_error: Option<String>,
     /// Time of last error.
     pub last_error_time: Option<Instant>,
+}
+
+impl std::fmt::Debug for LinkInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinkInfo")
+            .field("uri", &crate::link::endpoint_for_log(&self.uri))
+            .field("remote_key", &self.remote_key)
+            .field("peer_port", &self.peer_port)
+            .field("link_type", &self.link_type)
+            .field("outbound", &self.outbound)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
