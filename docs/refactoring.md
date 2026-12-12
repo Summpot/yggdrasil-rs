@@ -129,8 +129,34 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   Real TCP loopback with a group password, nodeinfo, remote debug queries
   and disconnect passed 25 consecutive times per OS. Rerun with
   `cargo test --locked -p yggdrasil --bin yggdrasil loopback_peers_exchange`.
-- [ ] Review address and route prefixes, IPv6 boundaries and TUN state.
-- [ ] Review routing selection, signed paths, bloom and pathfinder state.
+- [x] Share address and subnet derivation with TUN route prefixes. A temporary
+  release harness compared 65,792 IPv6 and subnet results, text forms and
+  recovered partial keys against the original. All matched. The all-zero
+  input no longer overflows in debug builds.
+- [x] Keep the installed route with the active TUN device, cancel retired
+  I/O and let the TUN adapter own the session MTU. Share IPv6 header checks
+  on ingress. Keep the existing default and narrowing rules. Repeat the
+  encrypted TCP loopback with IPv6 delivery 25 times per OS. This tests
+  the daemon queues without creating an interface or changing host routes.
+- [x] Verify the bundled Wintun bytes while holding a read handle and load
+  by absolute path. Leave unexpected files intact. Both filename slots
+  occupied by different contents now prevent TUN startup. Test extraction
+  and retry in temporary directories without loading the driver.
+- [x] Keep the port index in sync on disconnect and reassignment, including
+  512 operations against a single-table model. Remove unused ancestry,
+  cache and counter state. Only authenticated responses affect latency.
+- [x] Check signatures and publish accepted tree changes in one place.
+  Re-rooting previously failed to notify existing peers in two tests.
+  Group the challenge, response and pending announcements by peer. New
+  peers get a snapshot. Other peers get only changed entries, excluding
+  the latest relay and the subject.
+- [x] Share the cycle-checked ancestry walk. Preserve incomplete ancestry
+  for diagnostics, strict forwarding progress, same-peer link priority,
+  incumbent stability and the grace tick after losing a parent. Temporary
+  Rust differential tests against `6d03d9d` agreed on 65,536 lookups in
+  2,048 graphs and on 8,192 parent selections. Permanent tests cover real
+  signed transitions, costs, priority, stale information and loops.
+- [ ] Review signed path encoding, lookup throttling and bloom state.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
 
 The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
