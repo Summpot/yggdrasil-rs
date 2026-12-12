@@ -36,3 +36,71 @@ fn reference_positions_cover_every_tail_size_and_a_full_public_key() {
         assert!(filter.test_bytes(&input));
     }
 }
+
+#[test]
+fn compressed_words_use_most_significant_flags_and_big_endian_literals() {
+    use yggdrasil_routing::WireBloom;
+    use yggdrasil_wire::{WireDecode, WireEncode};
+    let mut words = [0; BLOOM_FILTER_U];
+    words[1] = u64::MAX;
+    words[2] = 0x0102030405060708;
+    words[127] = u64::MAX;
+
+    let mut flags0 = [0xff; 16];
+    flags0[0] = 0x9f;
+    flags0[15] = 0xfe;
+    let mut flags1 = [0; 16];
+    flags1[0] = 0x40;
+    flags1[15] = 1;
+    let want = [
+        flags0.as_slice(),
+        flags1.as_slice(),
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+    ]
+    .concat();
+    let bloom = RoutingBloom::from_words(words);
+    let mut bytes = vec![0xa5];
+    let wire = WireBloom::from_bloom(&bloom);
+    wire.wire_encode(&mut bytes).unwrap();
+    assert_eq!(bytes.remove(0), 0xa5);
+    assert_eq!(bytes, want);
+    assert_eq!(bytes.len(), wire.wire_size());
+    for cut in 0..bytes.len() {
+        assert!(WireBloom::wire_decode(&mut &bytes[..cut]).is_err());
+    }
+    bytes.push(0x55);
+    let mut data = bytes.as_slice();
+    assert_eq!(
+        WireBloom::wire_decode(&mut data)
+            .unwrap()
+            .to_bloom()
+            .unwrap(),
+        bloom
+    );
+    assert_eq!(data, [0x55]);
+}
+
+#[test]
+fn invalid_bloom_payloads_do_not_replace_received_state() {
+    use std::sync::Arc;
+    use yggdrasil_routing::{DefaultCallbacks, Router, RouterConfig};
+    use yggdrasil_types::{PrivateKey, PublicKey};
+    let mut r = Router::new(
+        PrivateKey::generate(),
+        RouterConfig::default(),
+        Arc::new(DefaultCallbacks),
+    );
+    let peer = PublicKey::from([1; 32]);
+    r.add_peer(peer, 0);
+    let mut full = Vec::new();
+    RoutingBloom::from_words([u64::MAX; BLOOM_FILTER_U]).encode_to(&mut full);
+    assert_eq!(full.len(), 32);
+    r.handle_inbound_bloom(&peer, &full).unwrap();
+    let mut empty = Vec::new();
+    RoutingBloom::new().encode_to(&mut empty);
+    empty.push(0);
+    for invalid in [empty, vec![0xff; 32], vec![0; 32], vec![0xff; 31]] {
+        assert!(r.handle_inbound_bloom(&peer, &invalid).is_err());
+        assert!(r.recv_bloom_test(&peer, &peer));
+    }
+}
