@@ -11,6 +11,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use super::admission::{Admission, Peer, background_setup};
+use super::server::ListenerName;
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::quic::{accept_stream, create_server_endpoint};
@@ -34,10 +35,20 @@ impl Links {
         sintf: &str,
         password: &[u8],
     ) -> Result<u16, LinkError> {
+        self.listen_tls(addr, ListenerName::direct(sintf), password)
+            .await
+    }
+
+    pub(super) async fn listen_tls(
+        self: &Arc<Self>,
+        addr: SocketAddr,
+        name: ListenerName,
+        password: &[u8],
+    ) -> Result<u16, LinkError> {
         self.listen_tcp(
             self.task_admission()?,
             addr,
-            sintf,
+            name,
             "tls".into(),
             0,
             password.to_vec(),
@@ -62,7 +73,7 @@ impl Links {
                 self.listen_tcp(
                     admission,
                     addr,
-                    uri,
+                    ListenerName::direct(uri),
                     protocol,
                     priority,
                     endpoint.options.password,
@@ -83,7 +94,7 @@ impl Links {
         self: &Arc<Self>,
         admission: Admission<'static>,
         addr: SocketAddr,
-        alias: &str,
+        name: ListenerName,
         protocol: String,
         priority: u8,
         password: Vec<u8>,
@@ -96,7 +107,8 @@ impl Links {
         self.register_listener(
             admission,
             Some(local),
-            &[alias, &bound, &local.to_string()],
+            name,
+            &[&bound, &local.to_string()],
             move |admission| async move {
                 let incoming = Arc::new(Incoming {
                     admission,
@@ -138,7 +150,8 @@ impl Links {
         self.register_listener(
             admission,
             Some(local),
-            &[&uri.raw, &format!("quic://{local}"), &local.to_string()],
+            ListenerName::direct(&uri.raw),
+            &[&format!("quic://{local}"), &local.to_string()],
             move |admission| async move {
                 let incoming = Arc::new(Incoming {
                     admission,
@@ -177,7 +190,8 @@ impl Links {
         self.register_listener(
             admission,
             None,
-            &[&uri.raw, &path],
+            ListenerName::direct(&uri.raw),
+            &[&path],
             move |admission| async move {
                 let incoming = Arc::new(Incoming {
                     admission,
@@ -310,7 +324,8 @@ mod tests {
             .register_listener(
                 admission,
                 None,
-                &["retiring"],
+                ListenerName::direct("retiring"),
+                &[],
                 move |admission| async move {
                     let incoming = Incoming {
                         admission,

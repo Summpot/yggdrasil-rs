@@ -81,6 +81,43 @@ async fn multicast_stop_releases_the_socket_before_rebinding() {
 }
 
 #[tokio::test]
+async fn multicast_retirement_only_closes_sockets_from_the_same_factory() {
+    let links = manager();
+    links.start().await.unwrap();
+    let a = LinksListenerFactory::new(Arc::clone(&links));
+    let b = LinksListenerFactory::new(Arc::clone(&links));
+    let addr = "[::1]:0".parse().unwrap();
+    let first = a.listen(addr, "lan", b"", 0).await.unwrap();
+    let second = b.listen(addr, "lan", b"", 0).await.unwrap();
+    let direct = links.listen(addr.into(), "lan", b"").await.unwrap();
+    let configured = links
+        .listen_uri("tcp://[::1]:0?tag=other|lan")
+        .await
+        .unwrap();
+    let ports = || {
+        let mut ports = links
+            .get_listeners()
+            .into_iter()
+            .map(|addr| addr.port())
+            .collect::<Vec<_>>();
+        ports.sort_unstable();
+        ports
+    };
+
+    a.stop_listener("lan").await;
+    let mut remaining = [second, direct, configured];
+    remaining.sort_unstable();
+    assert_eq!(ports(), remaining);
+    assert!(!ports().contains(&first));
+    b.stop_listener("lan").await;
+    assert!(links.stop_listener("tcp://[::1]:0?tag=other|lan"));
+    assert_eq!(ports(), [direct]);
+    assert!(links.stop_listener("lan"));
+    assert!(links.get_listeners().is_empty());
+    links.stop();
+}
+
+#[tokio::test]
 async fn idle_listeners_do_not_keep_the_manager_alive() {
     let links = manager();
     links.start().await.unwrap();

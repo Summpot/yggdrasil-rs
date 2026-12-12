@@ -25,10 +25,33 @@ pub(super) struct TlsIdentity {
     pub(super) acceptor: TlsAcceptor,
 }
 
+pub(super) struct ListenerName {
+    alias: String,
+    factory: Option<Arc<()>>,
+}
+
+impl ListenerName {
+    pub(super) fn direct(alias: &str) -> Self {
+        Self {
+            alias: alias.to_owned(),
+            factory: None,
+        }
+    }
+}
+
 struct Listener {
+    name: ListenerName,
     addr: Option<SocketAddr>,
     aliases: Vec<String>,
     task: JoinHandle<()>,
+}
+
+impl Listener {
+    fn aliases(&self) -> impl Iterator<Item = &String> {
+        std::iter::once(&self.name.alias)
+            .chain(&self.aliases)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 impl Server {
@@ -96,6 +119,7 @@ impl Links {
         &self,
         admission: Admission<'static>,
         addr: Option<SocketAddr>,
+        name: ListenerName,
         aliases: &[&str],
         accept: impl FnOnce(Admission<'static>) -> F + Send + 'static,
     ) -> Result<(), LinkError>
@@ -111,11 +135,8 @@ impl Links {
         server.listeners.retain(|l| !l.task.is_finished());
         server.listeners.push(Listener {
             addr,
-            aliases: aliases
-                .iter()
-                .filter(|s| !s.is_empty())
-                .map(|s| (*s).to_owned())
-                .collect(),
+            name,
+            aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
             task: tokio::spawn(
                 async move { accept(admission.for_listener(tokio::task::id())).await },
             ),
@@ -137,20 +158,31 @@ impl Links {
     /// Stop by original URI, bound address, or multicast interface name.
     /// Match full names before considering legacy prefixes.
     pub fn stop_listener(&self, key: &str) -> bool {
-        !self.retire_listeners(key, true).is_empty()
+        !self.retire_listeners(key, None).is_empty()
     }
 
-    fn retire_listeners(&self, key: &str, allow_prefix: bool) -> Vec<JoinHandle<()>> {
+    fn retire_listeners(&self, key: &str, factory: Option<&Arc<()>>) -> Vec<JoinHandle<()>> {
         let mut guard = self.server.write();
         let Some(server) = guard.as_mut() else {
             return Vec::new();
         };
         let suffix = format!("|{key}");
-        let exact = |l: &Listener| l.aliases.iter().any(|a| a == key || a.ends_with(&suffix));
-        let prefix = allow_prefix && !server.listeners.iter().any(exact);
+        let exact = |l: &Listener| match factory {
+            // A factory owns only its own interface. User aliases may end in
+            // the same text, even when they denote an unrelated transport.
+            Some(owner) => {
+                l.name.alias == key
+                    && l.name
+                        .factory
+                        .as_ref()
+                        .is_some_and(|id| Arc::ptr_eq(id, owner))
+            }
+            None => l.aliases().any(|a| a == key || a.ends_with(&suffix)),
+        };
+        let prefix = factory.is_none() && !server.listeners.iter().any(exact);
         let (retired, active): (Vec<_>, _) = std::mem::take(&mut server.listeners)
             .into_iter()
-            .partition(|l| exact(l) || (prefix && l.aliases.iter().any(|a| a.starts_with(key))));
+            .partition(|l| exact(l) || (prefix && l.aliases().any(|a| a.starts_with(key))));
         server.listeners = active;
         retired
             .into_iter()
@@ -195,12 +227,16 @@ fn generate_self_signed_cert()
 /// This allows the multicast module to create TLS listeners via the Links manager.
 pub struct LinksListenerFactory {
     links: Arc<Links>,
+    id: Arc<()>,
 }
 
 impl LinksListenerFactory {
     /// Create a new listener factory wrapping the Links manager.
     pub fn new(links: Arc<Links>) -> Self {
-        Self { links }
+        Self {
+            links,
+            id: Arc::new(()),
+        }
     }
 }
 
@@ -213,16 +249,20 @@ impl yggdrasil_multicast::ListenerFactory for LinksListenerFactory {
         password: &[u8],
         _priority: u8,
     ) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
+        let name = ListenerName {
+            alias: interface.to_owned(),
+            factory: Some(Arc::clone(&self.id)),
+        };
         let port = self
             .links
-            .listen(SocketAddr::V6(addr), interface, password)
+            .listen_tls(SocketAddr::V6(addr), name, password)
             .await?;
         Ok(port)
     }
 
     async fn stop_listener(&self, interface: &str) {
         // Rebinding the same port must wait for the old socket to drop.
-        for task in self.links.retire_listeners(interface, false) {
+        for task in self.links.retire_listeners(interface, Some(&self.id)) {
             let _ = task.await;
         }
     }
@@ -243,7 +283,7 @@ mod tests {
         links.start().await.unwrap();
         assert!(
             links
-                .register_listener(old, None, &["old"], |_| async {})
+                .register_listener(old, None, ListenerName::direct("old"), &[], |_| async {})
                 .is_err()
         );
         assert!(!links.stop_listener("old"));
