@@ -135,9 +135,9 @@ fn exchange(mut stream: impl Read + Write, request: &str) -> Result<String, Admi
 
 /// Response types for various admin commands.
 pub mod responses {
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, Serialize)]
     #[serde(rename_all = "camelCase")]
     pub struct ListEntry {
         pub command: String,
@@ -146,7 +146,7 @@ pub mod responses {
         pub fields: Vec<String>,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, Serialize)]
     pub struct ListResponse {
         pub list: Vec<ListEntry>,
     }

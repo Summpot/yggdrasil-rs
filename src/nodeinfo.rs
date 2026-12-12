@@ -26,7 +26,7 @@ pub type DebugSelfFn = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 pub type DebugKeysFn = Arc<dyn Fn() -> Vec<PublicKey> + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Query {
+pub(crate) enum Query {
     NodeInfo,
     DebugSelf,
     DebugPeers,

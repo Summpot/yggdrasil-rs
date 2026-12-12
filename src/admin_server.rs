@@ -14,7 +14,13 @@ use crate::Core;
 use crate::VERSION;
 use yggdrasil_routing::Router;
 
+mod remote;
 mod transport;
+
+use crate::admin::responses::{ListEntry, ListResponse};
+use serde_json::Value;
+
+type Reply = Result<Value, String>;
 
 /// Admin server errors.
 #[derive(Debug, Error)]
@@ -62,6 +68,21 @@ pub struct AdminRequestEcho {
     pub arguments: Option<serde_json::Value>,
 }
 
+impl AdminResponse {
+    fn new(request: AdminRequestEcho, result: Reply) -> Self {
+        let (status, response, error) = match result {
+            Ok(value) => ("success", Some(value), None),
+            Err(error) => ("error", None, Some(error)),
+        };
+        Self {
+            status: status.into(),
+            request,
+            response,
+            error,
+        }
+    }
+}
+
 /// Handler function type.
 pub type HandlerFn = Box<
     dyn Fn(Option<serde_json::Value>, &AdminContext) -> Result<serde_json::Value, String>
@@ -73,7 +94,7 @@ pub type HandlerFn = Box<
 struct Handler {
     description: String,
     args: Vec<String>,
-    handler: HandlerFn,
+    handler: Option<HandlerFn>,
 }
 
 /// Snapshot of a multicast interface for `getMulticastInterfaces`.
@@ -100,8 +121,8 @@ pub struct AdminContext {
 /// Admin socket server.
 pub struct AdminServer {
     listen_addr: String,
-    handlers: RwLock<HashMap<String, Handler>>,
-    context: Arc<RwLock<AdminContext>>,
+    handlers: RwLock<HashMap<String, Arc<Handler>>>,
+    context: RwLock<AdminContext>,
     shutdown_tx: broadcast::Sender<()>,
     running: RwLock<bool>,
 }
@@ -113,7 +134,7 @@ impl AdminServer {
         Self {
             listen_addr: listen_addr.to_string(),
             handlers: RwLock::new(HashMap::new()),
-            context: Arc::new(RwLock::new(AdminContext {
+            context: RwLock::new(AdminContext {
                 core,
                 links: None,
                 tun_name: None,
@@ -121,7 +142,7 @@ impl AdminServer {
                 tun_enabled: false,
                 router: None,
                 multicast_interfaces: RwLock::new(Vec::new()),
-            })),
+            }),
             shutdown_tx,
             running: RwLock::new(false),
         }
@@ -158,24 +179,27 @@ impl AdminServer {
             + Sync
             + 'static,
     {
-        let mut handlers = self.handlers.write();
-        handlers.insert(
+        self.register(name, description, args, Some(Box::new(handler)));
+    }
+
+    fn register(&self, name: &str, description: &str, args: Vec<&str>, handler: Option<HandlerFn>) {
+        self.handlers.write().insert(
             name.to_lowercase(),
-            Handler {
+            Arc::new(Handler {
                 description: description.to_string(),
-                args: args.into_iter().map(|s| s.to_string()).collect(),
-                handler: Box::new(handler),
-            },
+                args: args.into_iter().map(str::to_owned).collect(),
+                handler,
+            }),
         );
     }
 
     /// Setup default admin handlers.
     pub fn setup_handlers(&self) {
-        // list - List available commands
-        self.add_handler("list", "List available commands", vec![], |_, _| {
-            // This is handled specially in handle_request
-            Ok(serde_json::json!({}))
-        });
+        // Reserved commands work before setup. Only their help is registered.
+        self.register("list", "List available commands", vec![], None);
+        for (name, description, _) in remote::QUERIES {
+            self.register(name, description, vec!["key"], None);
+        }
 
         // getSelf - Get self info
         self.add_handler(
@@ -214,31 +238,6 @@ impl AdminServer {
                 Ok(serde_json::json!({
                     "peers": collect_peers(ctx, sort)
                 }))
-            },
-        );
-
-        // getNodeInfo - local nodeinfo, or remote by public key
-        self.add_handler(
-            "getNodeInfo",
-            "Request nodeinfo from a remote node by its public key",
-            vec!["key"],
-            |args, ctx| {
-                let key = args
-                    .as_ref()
-                    .and_then(|v| v.get("key"))
-                    .and_then(|k| k.as_str())
-                    .unwrap_or("");
-                let self_key = hex::encode(ctx.core.public_key().as_bytes());
-                if key.is_empty() || key.eq_ignore_ascii_case(&self_key) {
-                    let mut map = serde_json::Map::new();
-                    map.insert(self_key, ctx.core.node_info());
-                    return Ok(serde_json::Value::Object(map));
-                }
-                let decoded = hex::decode(key).map_err(|e| format!("failed to decode public key: {e}"))?;
-                if decoded.len() != 32 {
-                    return Err("invalid public key length".to_string());
-                }
-                Err("remote nodeinfo is handled asynchronously".to_string())
             },
         );
 
@@ -375,25 +374,6 @@ impl AdminServer {
             },
         );
 
-        self.add_handler(
-            "debug_remoteGetSelf",
-            "Debug use only",
-            vec!["key"],
-            |_, _| Err("debug_remoteGetSelf is handled asynchronously".to_string()),
-        );
-        self.add_handler(
-            "debug_remoteGetPeers",
-            "Debug use only",
-            vec!["key"],
-            |_, _| Err("debug_remoteGetPeers is handled asynchronously".to_string()),
-        );
-        self.add_handler(
-            "debug_remoteGetTree",
-            "Debug use only",
-            vec!["key"],
-            |_, _| Err("debug_remoteGetTree is handled asynchronously".to_string()),
-        );
-
         // addPeer - Add a peer
         self.add_handler(
             "addPeer",
@@ -470,261 +450,44 @@ impl AdminServer {
 
     /// Handle a request.
     pub async fn handle_request(&self, request: &AdminRequest) -> AdminResponse {
-        let arguments = match &request.arguments {
-            Some(serde_json::Value::Null) => None,
-            other => other.clone(),
-        };
-        let request_echo = AdminRequestEcho {
+        let echo = AdminRequestEcho {
             request: request.name.clone(),
-            arguments: arguments.clone(),
+            arguments: request.arguments.clone().filter(|v| !v.is_null()),
         };
-
-        let name_lower = request.name.to_lowercase();
-        if name_lower == "getnodeinfo" {
-            return self.handle_get_nodeinfo(arguments, request_echo).await;
-        }
-        if name_lower == "debug_remotegetself" {
-            return self
-                .handle_debug_remote("self", arguments, request_echo)
-                .await;
-        }
-        if name_lower == "debug_remotegetpeers" {
-            return self
-                .handle_debug_remote("peers", arguments, request_echo)
-                .await;
-        }
-        if name_lower == "debug_remotegettree" {
-            return self
-                .handle_debug_remote("tree", arguments, request_echo)
-                .await;
-        }
-
-        // Special handling for 'list' command
-        if request.name.to_lowercase() == "list" {
-            let handlers = self.handlers.read();
-            let mut list: Vec<serde_json::Value> = handlers
-                .iter()
-                .map(|(name, h)| {
-                    serde_json::json!({
-                        "command": name,
-                        "description": h.description,
-                        "fields": h.args,
-                    })
-                })
-                .collect();
-            list.sort_by(|a, b| {
-                a.get("command")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .cmp(b.get("command").and_then(|v| v.as_str()).unwrap_or(""))
-            });
-
-            return AdminResponse {
-                status: "success".to_string(),
-                error: None,
-                request: request_echo,
-                response: Some(serde_json::json!({ "list": list })),
-            };
-        }
-
-        let handlers = self.handlers.read();
-        let name_lower = request.name.to_lowercase();
-
-        if let Some(handler) = handlers.get(&name_lower) {
-            let ctx = self.context.read();
-            match (handler.handler)(arguments, &ctx) {
-                Ok(response) => AdminResponse {
-                    status: "success".to_string(),
-                    error: None,
-                    request: request_echo,
-                    response: Some(response),
-                },
-                Err(e) => AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(e),
-                    request: request_echo,
-                    response: None,
-                },
-            }
+        let name = request.name.to_lowercase();
+        let result = if name == "list" {
+            self.list()
+        } else if let Some((_, _, query)) = remote::QUERIES.iter().find(|(cmd, _, _)| *cmd == name)
+        {
+            let core = self.context.read().core.clone();
+            remote::handle(&core, *query, echo.arguments.as_ref()).await
         } else {
-            AdminResponse {
-                status: "error".to_string(),
-                error: Some(format!(
+            // A handler can register another handler. Drop the catalog lock
+            // before invoking user code.
+            let handler = self.handlers.read().get(&name).cloned();
+            match handler.as_ref().and_then(|h| h.handler.as_ref()) {
+                Some(run) => run(echo.arguments.clone(), &self.context.read()),
+                None => Err(format!(
                     "Unknown action '{}', try 'list' for help",
                     request.name
                 )),
-                request: request_echo,
-                response: None,
             }
-        }
+        };
+        AdminResponse::new(echo, result)
     }
 
-    async fn handle_get_nodeinfo(
-        &self,
-        arguments: Option<serde_json::Value>,
-        request_echo: AdminRequestEcho,
-    ) -> AdminResponse {
-        let key = arguments
-            .as_ref()
-            .and_then(|v| v.get("key"))
-            .and_then(|k| k.as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let core = {
-            let ctx = self.context.read();
-            let self_key = hex::encode(ctx.core.public_key().as_bytes());
-            if key.is_empty() || key.eq_ignore_ascii_case(&self_key) {
-                let mut map = serde_json::Map::new();
-                map.insert(self_key, ctx.core.node_info());
-                return AdminResponse {
-                    status: "success".to_string(),
-                    error: None,
-                    request: request_echo,
-                    response: Some(serde_json::Value::Object(map)),
-                };
-            }
-            Arc::clone(&ctx.core)
-        };
-
-        let decoded = match hex::decode(&key) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(format!("failed to decode public key: {e}")),
-                    request: request_echo,
-                    response: None,
-                };
-            }
-        };
-        if decoded.len() != 32 {
-            return AdminResponse {
-                status: "error".to_string(),
-                error: Some("invalid public key length".to_string()),
-                request: request_echo,
-                response: None,
-            };
-        }
-        let pk = match yggdrasil_types::PublicKey::from_bytes(&decoded) {
-            Ok(pk) => pk,
-            Err(e) => {
-                return AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(e.to_string()),
-                    request: request_echo,
-                    response: None,
-                };
-            }
-        };
-        match core.request_remote_nodeinfo(pk).await {
-            Ok(info) => {
-                let mut map = serde_json::Map::new();
-                map.insert(key.to_string(), info);
-                AdminResponse {
-                    status: "success".to_string(),
-                    error: None,
-                    request: request_echo,
-                    response: Some(serde_json::Value::Object(map)),
-                }
-            }
-            Err(e) => AdminResponse {
-                status: "error".to_string(),
-                error: Some(e),
-                request: request_echo,
-                response: None,
-            },
-        }
+    fn list(&self) -> Reply {
+        let list = self
+            .get_handler_list()
+            .into_iter()
+            .map(|(command, description, fields)| ListEntry {
+                command,
+                description,
+                fields,
+            })
+            .collect();
+        serde_json::to_value(ListResponse { list }).map_err(|e| e.to_string())
     }
-
-    async fn handle_debug_remote(
-        &self,
-        kind: &str,
-        arguments: Option<serde_json::Value>,
-        request_echo: AdminRequestEcho,
-    ) -> AdminResponse {
-        let key = arguments
-            .as_ref()
-            .and_then(|v| v.get("key"))
-            .and_then(|k| k.as_str())
-            .unwrap_or("")
-            .to_string();
-        let decoded = match hex::decode(&key) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                return AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(format!("failed to decode public key: {e}")),
-                    request: request_echo,
-                    response: None,
-                };
-            }
-        };
-        if decoded.len() != 32 {
-            return AdminResponse {
-                status: "error".to_string(),
-                error: Some("invalid public key length".to_string()),
-                request: request_echo,
-                response: None,
-            };
-        }
-        let pk = match yggdrasil_types::PublicKey::from_bytes(&decoded) {
-            Ok(pk) => pk,
-            Err(e) => {
-                return AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(e.to_string()),
-                    request: request_echo,
-                    response: None,
-                };
-            }
-        };
-        let core = Arc::clone(&self.context.read().core);
-        let ip = yggdrasil_address::addr_for_key(&pk)
-            .map(|a| a.to_string())
-            .unwrap_or_default();
-        let result = match kind {
-            "self" => core.request_debug_self(pk).await.map(|v| {
-                let mut map = serde_json::Map::new();
-                map.insert(ip, v);
-                serde_json::Value::Object(map)
-            }),
-            "peers" => core.request_debug_peers(pk).await.map(|bytes| {
-                let keys = split_key_hexes(&bytes);
-                let mut map = serde_json::Map::new();
-                map.insert(ip, serde_json::json!({ "keys": keys }));
-                serde_json::Value::Object(map)
-            }),
-            _ => core.request_debug_tree(pk).await.map(|bytes| {
-                let keys = split_key_hexes(&bytes);
-                let mut map = serde_json::Map::new();
-                map.insert(ip, serde_json::json!({ "keys": keys }));
-                serde_json::Value::Object(map)
-            }),
-        };
-        match result {
-            Ok(body) => AdminResponse {
-                status: "success".to_string(),
-                error: None,
-                request: request_echo,
-                response: Some(body),
-            },
-            Err(e) => AdminResponse {
-                status: "error".to_string(),
-                error: Some(e),
-                request: request_echo,
-                response: None,
-            },
-        }
-    }
-}
-
-fn split_key_hexes(bytes: &[u8]) -> Vec<String> {
-    bytes
-        .chunks(32)
-        .filter(|c| c.len() == 32)
-        .map(hex::encode)
-        .collect()
 }
 
 fn collect_peers(ctx: &AdminContext, sort: &str) -> Vec<serde_json::Value> {
@@ -851,9 +614,7 @@ mod tests {
     use yggdrasil_types::PrivateKey;
 
     fn server_with_core() -> (AdminServer, Arc<crate::Core>) {
-        let core = Arc::new(
-            crate::Core::with_private_key(PrivateKey::generate()).unwrap(),
-        );
+        let core = Arc::new(crate::Core::with_private_key(PrivateKey::generate()).unwrap());
         let server = AdminServer::new("none", Arc::clone(&core));
         server.setup_handlers();
         (server, core)
@@ -874,7 +635,11 @@ mod tests {
         assert!(!text.contains("buildName"), "old buildName present: {text}");
     }
 
-    async fn req(server: &AdminServer, name: &str, args: Option<serde_json::Value>) -> serde_json::Value {
+    async fn req(
+        server: &AdminServer,
+        name: &str,
+        args: Option<serde_json::Value>,
+    ) -> serde_json::Value {
         let response = server
             .handle_request(&AdminRequest {
                 name: name.to_string(),
@@ -882,7 +647,11 @@ mod tests {
                 keepalive: false,
             })
             .await;
-        assert_eq!(response.status, "success", "{:?} {:?}", name, response.error);
+        assert_eq!(
+            response.status, "success",
+            "{:?} {:?}",
+            name, response.error
+        );
         response.response.expect("response body")
     }
 
@@ -898,7 +667,10 @@ mod tests {
         assert_eq!(response.status, "success");
         let body = response.response.unwrap();
         let hex_key = hex::encode(core.public_key().as_bytes());
-        assert!(body.get(&hex_key).is_some(), "local nodeinfo keyed by hex public key, got {body}");
+        assert!(
+            body.get(&hex_key).is_some(),
+            "local nodeinfo keyed by hex public key, got {body}"
+        );
         assert!(body.get("self").is_none());
     }
 
@@ -928,8 +700,7 @@ mod tests {
         let peers = req(&server, "getPeers", None).await;
         assert_go_names(&peers);
         assert!(peers.get("peers").is_some());
-        let _: crate::admin::responses::GetPeersResponse =
-            serde_json::from_value(peers).unwrap();
+        let _: crate::admin::responses::GetPeersResponse = serde_json::from_value(peers).unwrap();
 
         let tree = req(&server, "getTree", None).await;
         assert_go_names(&tree);
@@ -1035,7 +806,10 @@ mod tests {
             .expect("down peer in getPeers");
         assert_eq!(peer["up"], false);
         assert!(
-            peer.get("last_error").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false),
+            peer.get("last_error")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.is_empty())
+                .unwrap_or(false),
             "last_error: {peer}"
         );
 
@@ -1086,17 +860,26 @@ mod tests {
             match dtype {
                 crate::proto::DEBUG_GET_SELF_REQUEST => {
                     let json = serde_json::to_vec(&serde_json::json!({"key": "remote"})).unwrap();
-                    let mut proto = vec![crate::proto::PROTO_DEBUG, crate::proto::DEBUG_GET_SELF_RESPONSE];
+                    let mut proto = vec![
+                        crate::proto::PROTO_DEBUG,
+                        crate::proto::DEBUG_GET_SELF_RESPONSE,
+                    ];
                     proto.extend_from_slice(&json);
                     let _ = core_cb.handle_session_proto(&key, &proto);
                 }
                 crate::proto::DEBUG_GET_PEERS_REQUEST => {
-                    let mut proto = vec![crate::proto::PROTO_DEBUG, crate::proto::DEBUG_GET_PEERS_RESPONSE];
+                    let mut proto = vec![
+                        crate::proto::PROTO_DEBUG,
+                        crate::proto::DEBUG_GET_PEERS_RESPONSE,
+                    ];
                     proto.extend_from_slice(key.as_bytes());
                     let _ = core_cb.handle_session_proto(&key, &proto);
                 }
                 crate::proto::DEBUG_GET_TREE_REQUEST => {
-                    let mut proto = vec![crate::proto::PROTO_DEBUG, crate::proto::DEBUG_GET_TREE_RESPONSE];
+                    let mut proto = vec![
+                        crate::proto::PROTO_DEBUG,
+                        crate::proto::DEBUG_GET_TREE_RESPONSE,
+                    ];
                     proto.extend_from_slice(&[0x11u8; 32]);
                     let _ = core_cb.handle_session_proto(&key, &proto);
                 }
@@ -1115,10 +898,7 @@ mod tests {
         assert!(peers_body[ip.as_str()]["keys"].as_array().unwrap().len() == 1);
 
         let tree_body = req(&server, "debug_remoteGetTree", args).await;
-        assert_eq!(
-            tree_body[ip.as_str()]["keys"][0],
-            hex::encode([0x11u8; 32])
-        );
+        assert_eq!(tree_body[ip.as_str()]["keys"][0], hex::encode([0x11u8; 32]));
     }
 
     #[tokio::test]
@@ -1134,10 +914,7 @@ mod tests {
         let response = server.handle_request(&request).await;
         assert_eq!(response.status, "error");
         let err = response.error.unwrap();
-        assert!(
-            err.contains("timed out waiting for response"),
-            "{err}"
-        );
+        assert!(err.contains("timed out waiting for response"), "{err}");
         let elapsed = started.elapsed();
         assert!(
             elapsed >= Duration::from_secs(5) && elapsed < Duration::from_secs(8),
@@ -1151,7 +928,13 @@ mod tests {
         let remote_key = PrivateKey::generate().public_key();
         let core_cb = Arc::clone(&core);
         core.set_session_send(Arc::new(move |key, payload| {
-            assert_eq!(payload, vec![crate::proto::SESSION_PROTO, crate::proto::PROTO_NODEINFO_REQUEST]);
+            assert_eq!(
+                payload,
+                vec![
+                    crate::proto::SESSION_PROTO,
+                    crate::proto::PROTO_NODEINFO_REQUEST
+                ]
+            );
             let json = serde_json::to_vec(&serde_json::json!({"name": "remote"})).unwrap();
             let mut proto = vec![crate::proto::PROTO_NODEINFO_RESPONSE];
             proto.extend_from_slice(&json);

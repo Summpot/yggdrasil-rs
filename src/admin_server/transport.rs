@@ -142,15 +142,13 @@ async fn handle_connection(
             Ok(request) => (server.handle_request(&request).await, request.keepalive),
             // Malformed lines have no keepalive flag. Allow the caller to retry.
             Err(e) => (
-                AdminResponse {
-                    status: "error".into(),
-                    error: Some(format!("Failed to parse request: {e}")),
-                    request: AdminRequestEcho {
+                AdminResponse::new(
+                    AdminRequestEcho {
                         request: String::new(),
                         arguments: None,
                     },
-                    response: None,
-                },
+                    Err(format!("Failed to parse request: {e}")),
+                ),
                 true,
             ),
         };
