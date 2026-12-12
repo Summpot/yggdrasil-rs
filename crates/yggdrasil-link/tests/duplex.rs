@@ -109,3 +109,128 @@ async fn reply_signs_the_remote_requester_then_our_key_and_assigned_port() {
         matches!(received.try_recv().unwrap(),PeerEvent::SigRequest{from, req:r} if from==requester && r==req)
     );
 }
+
+#[tokio::test]
+async fn malformed_or_unsigned_control_data_cannot_reach_the_router() {
+    use yggdrasil_types::Signature;
+    use yggdrasil_wire::{
+        PathNotify, PathNotifyInfo, RouterAnnounce, RouterSigReq, RouterSigRes, WireEncode,
+    };
+    let (local, mut remote) = duplex(4096);
+    let (_tx, rx, events, mut received) = create_peer_channels();
+    let peer = PrivateKey::generate();
+    let key = peer.public_key();
+    let handler = PeerHandler::new(local, PrivateKey::generate(), key, 5, rx, events);
+    for kind in [
+        WirePacketType::ProtoSigReq,
+        WirePacketType::ProtoSigRes,
+        WirePacketType::ProtoPathLookup,
+        WirePacketType::ProtoPathNotify,
+        WirePacketType::ProtoPathBroken,
+        WirePacketType::ProtoAnnounce,
+        WirePacketType::Traffic,
+    ] {
+        write_frame_with_payload(&mut remote, kind, &[])
+            .await
+            .unwrap();
+    }
+    let res = RouterSigRes::signed(RouterSigReq::new(1, 2), 0, &key, &peer);
+    let announcement = RouterAnnounce {
+        key,
+        parent: key,
+        sig: res.psig,
+        sig_res: res,
+    };
+    let mut info = PathNotifyInfo {
+        seq: 3,
+        path: vec![4],
+        sig: Signature::default(),
+    };
+    info.sign(&peer);
+    let notify = PathNotify {
+        path: vec![2],
+        watermark: 5,
+        source: key,
+        dest: key,
+        info,
+    };
+    let mut ann_payload = Vec::new();
+    announcement.wire_encode(&mut ann_payload).unwrap();
+    let mut path_payload = Vec::new();
+    notify.wire_encode(&mut path_payload).unwrap();
+    for (ty, mut bytes) in [
+        (WirePacketType::ProtoAnnounce, ann_payload),
+        (WirePacketType::ProtoPathNotify, path_payload),
+    ] {
+        *bytes.last_mut().unwrap() ^= 1;
+        write_frame_with_payload(&mut remote, ty, &bytes)
+            .await
+            .unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        write_frame_with_payload(&mut remote, ty, &bytes)
+            .await
+            .unwrap();
+    }
+    remote.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), handler.run())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(received.try_recv().unwrap(),PeerEvent::Announce{from,announce} if from==key && announce==announcement)
+    );
+    assert!(
+        matches!(received.try_recv().unwrap(),PeerEvent::PathNotify{from,notify:n} if from==key && n==notify)
+    );
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        PeerEvent::Disconnected { .. }
+    ));
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn only_first_signature_response_consumes_the_elapsed_time() {
+    use yggdrasil_wire::{RouterSigReq, RouterSigRes, WireEncode};
+    let (local, mut remote) = duplex(1024);
+    let (tx, rx, events, mut received) = create_peer_channels();
+    let peer = PrivateKey::generate();
+    let key = peer.public_key();
+    let us = PrivateKey::generate();
+    let req = RouterSigReq::new(4, 6);
+    let mut payload = Vec::new();
+    req.wire_encode(&mut payload).unwrap();
+    tx.send(OutgoingPacket {
+        packet_type: WirePacketType::ProtoSigReq,
+        payload,
+    })
+    .await
+    .unwrap();
+    let res = RouterSigRes::signed(req, 34, &us.public_key(), &peer);
+    let handler = PeerHandler::new(local, us, key, 76, rx, events);
+    let mut run = std::pin::pin!(handler.run());
+    assert!(futures::poll!(&mut run).is_pending());
+    assert_eq!(
+        read_frame(&mut remote).await.unwrap().packet_type,
+        WirePacketType::ProtoSigReq
+    );
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    let mut payload = Vec::new();
+    res.wire_encode(&mut payload).unwrap();
+    for _ in 0..2 {
+        write_frame_with_payload(&mut remote, WirePacketType::ProtoSigRes, &payload)
+            .await
+            .unwrap();
+    }
+    remote.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), run)
+        .await
+        .unwrap()
+        .unwrap();
+    for expected_zero in [false, true] {
+        assert!(
+            matches!(received.try_recv().unwrap(),PeerEvent::SigResponse{from,res:r,rtt}
+            if from==key && r==res && rtt.is_zero()==expected_zero)
+        );
+    }
+}
