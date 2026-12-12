@@ -1,5 +1,27 @@
 # Refactoring ledger
 
+## Finding a rule
+
+Run `cargo test --locked -p <package>` for one package. Commands below
+continue after `cargo test --locked` and can run without a TUN device.
+
+| Change | Start here | Focused checks |
+| --- | --- | --- |
+| Key material and persisted config | `yggdrasil-types/src/keys.rs`, `yggdrasil-config/src/{config,key_file,defaults}.rs` | `-p yggdrasil-types -p yggdrasil-config`, `-p yggdrasil --test cli_config` |
+| Address derivation and installed route | `yggdrasil-address`, `yggdrasil-tun/src/tun.rs` | `-p yggdrasil-address -p yggdrasil-tun` |
+| Versions, peering digest and packet bytes | `yggdrasil-wire/src/{peering,packet,framing}.rs` | `-p yggdrasil-wire`, `-p yggdrasil-link --lib handshake` |
+| Peer options, admission and lifetime | `yggdrasil-link/src/links/`, `yggdrasil-link/src/peer_handler.rs` | `-p yggdrasil-link --test uri_contract --test admission --test listeners --test retry` |
+| Discovery | `yggdrasil-multicast/src/multicast/`, `src/daemon/discovery.rs` | `-p yggdrasil-multicast`, `-p yggdrasil --bin yggdrasil discovery` |
+| Secret derivation and session promotion | `yggdrasil-crypto`, `yggdrasil-session/src/{manager,info}.rs` | `-p yggdrasil-crypto -p yggdrasil-session` |
+| Routing and delivery | `yggdrasil-routing/src/router/` for decisions, `src/routing/` for live queues | `-p yggdrasil-routing`, `-p yggdrasil --bin yggdrasil routing` |
+| Local and remote admin queries | `src/admin_server/`, `src/admin/responses.rs`, `src/nodeinfo.rs` | `-p yggdrasil --lib`, `-p yggdrasil --test admin_contract --test cli_admin` |
+| Startup and services | `src/daemon.rs`, `src/daemon/`, `src/service.rs` | `-p yggdrasil --bin yggdrasil daemon`, `-p yggdrasil --bin yggdrasil service` |
+
+Package paths start in `crates/`. Check the full workspace for changes to
+public types or shared rules. Build targets live in `.github/workflows/_targets.yml`.
+Run `actionlint` for workflow edits. Image bootstrap lives in `docker/entrypoint.sh`
+and its two-container check in `docker/integration.py`.
+
 ## Starting point
 
 At `43125611` the workspace contains the daemon/library and ten local crates.
@@ -34,6 +56,33 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   `git diff --check`, then repeat workspace checks across boundaries.
   Compare public exports, aliases and serialized fields even when no internal
   caller exists. Keep tests for both accepted and rejected inputs.
+
+## Scope after the refactor
+
+At `4c44aad` the same eleven packages still form an acyclic graph.
+Regular dependency declarations across package and target tables fell
+from 131 to 108, development declarations rose from one to three and
+the lockfile went from 380 to 371 packages. Internal edges fell from
+30 to 26. The following list includes development dependencies.
+
+| Package | Local dependencies |
+| --- | --- |
+| types | None |
+| address, config, crypto, wire | types |
+| tun | address |
+| multicast | types, wire |
+| link | address, multicast, types, wire |
+| routing | address, types, wire |
+| session | crypto, types, wire |
+| root | All local packages except crypto |
+
+The main entry point went from 1,278 to 133 lines, the links manager
+file from 2,413 to 257 and the admin server file from 1,469 to 290.
+Those file counts include moved tests. Across `src`, `crates` and `tests`,
+a separate estimate counts 17,447 → 16,042 non-test Rust lines across
+61 → 113 implementation files. Test lines rose from 2,216 to 9,242.
+This counts blanks and comments and classifies test files and trailing
+`cfg(test)` modules as tests. The figure measures code volume only.
 
 ## Queue and decisions
 
@@ -85,7 +134,7 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   Standalone stream adapters still use two-byte lengths. The live peer
   protocol uses varints. Oversized frames and backoff values return errors.
   Source binding now works on a single-thread runtime.
-- [x] Retire aliases with the listener, await multicast socket closure and
+- [x] Retire aliases with the listener, release multicast sockets and
   cancel incomplete handshakes. Reject stale registration after a restart
   and concurrent duplicate URIs. On Linux the four listener regression
   tests passed 30 consecutive runs. Both platforms tested all transports.
@@ -230,6 +279,25 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   The retry and independent-address regression passed 40 times per OS.
   Both live multicast checks passed on Linux. Distinct advertisements
   remain unbounded. A general resource limit requires a policy decision.
+- [x] Replay buffered WebSocket bytes after an HTTP upgrade. Bound the
+  upgrade header, preserve the first frame and cover fragmented input.
+  An in-memory 4,130-byte input went from 4,130 reads to four. The public
+  stream kept its previous auto traits after a rustdoc API comparison.
+- [x] Select the existing ring provider for standalone links as well as the
+  manager. Share TLS and QUIC setup while keeping key logging off for QUIC.
+  Validate the explicit peering key before verifying a signature. Keep
+  extension handling and derive fixed TLV lengths from their actual fields.
+- [x] Read live multicast state for admin requests. The private Linux
+  interface checks exposed stale results across hotplug. Repeated stop,
+  interface removal and restart now retire only listeners created by
+  that factory, even if another listener uses the interface name.
+- [x] Release stream sockets on either registry removal or task exit.
+  Binding the same port now works even with the original runtime parked.
+  QUIC connections still share an endpoint. Do not close them on retirement.
+  Probe Unix stream sockets without blocking before removing stale paths.
+  In isolated Linux processes, four duplicate admin starts left the first
+  identity reachable. Six pairs of concurrent starts admitted one owner per
+  pair. Both a killed and a cleanly stopped daemon could be replaced.
 - [ ] Review remaining lint diagnostics and high-risk runtime changes.
 - [ ] Recheck workspace, CLI, platform-specific coverage and public API.
 
@@ -353,6 +421,21 @@ contract and avoid automatically replaying mutations.
 Preserve the observed double `/64/64` suffix, distinct CLI precedence rules,
 permissive legacy PEM reader and existing peer admission policy. Changing these
 requires a compatibility decision.
+
+The transport verifier for self-signed peers accepts certificates and TLS
+handshake signatures without checking them. This is existing policy on both
+stream TLS and QUIC. Peer authentication happens separately and does not
+check that the TLS certificate belongs to the peer key. Changing this needs
+a compatible identity binding and interoperability tests. Stream TLS still
+honors an explicit `SSLKEYLOGFILE`. QUIC does not enable key logging.
+
+Admin responses can echo credentials and status queries can still
+include a peer URI. Keep these wire responses compatible and restrict
+access to the admin endpoint. Diagnostic redaction does not change them.
+
+Network interface enumeration still runs on multicast reception. Changing
+its cadence affects when an interface loses eligibility. Keep the current
+refresh behavior until the allowed delay is defined.
 
 The old Dockerfile and release instructions used `gen-conf`, which exits 2.
 Generating a key during image build would reuse it across containers.
