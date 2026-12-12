@@ -4,31 +4,44 @@
 //! This provides firewall-friendly connections and browser compatibility.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use yggdrasil_types::PublicKey;
 
-use crate::link::{Link, LinkConfig, LinkError, LinkInfo, PASSWORD};
+use crate::link::{CloseSignal, Link, LinkConfig, LinkError, LinkInfo, PASSWORD};
 
 mod server;
 pub use server::{PrefixedStream, accept_ygg_websocket, accept_ygg_websocket_or_health};
 
 const SUBPROTOCOL: &str = "ygg-ws";
 
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
 /// A WebSocket link (ws:// or wss://).
 pub struct WebSocketLink {
     info: LinkInfo,
-    ws_stream: Mutex<WebSocketStream<MaybeTlsStream<TcpStream>>>,
-    connected: AtomicBool,
+    reader: Mutex<SplitStream<Socket>>,
+    writer: Mutex<SplitSink<Socket, Message>>,
+    closed: CloseSignal,
 }
 
 impl WebSocketLink {
+    fn new(info: LinkInfo, socket: Socket) -> Self {
+        let (writer, reader) = socket.split();
+        Self {
+            info,
+            reader: Mutex::new(reader),
+            writer: Mutex::new(writer),
+            closed: CloseSignal::new(),
+        }
+    }
+
     /// Connect to a WebSocket server.
     pub async fn connect(
         uri: &str,
@@ -64,8 +77,8 @@ impl WebSocketLink {
             "ws"
         };
 
-        Ok(Self {
-            info: LinkInfo {
+        Ok(Self::new(
+            LinkInfo {
                 remote_key,
                 remote_addr,
                 local_addr,
@@ -73,9 +86,8 @@ impl WebSocketLink {
                 outbound: true,
                 established: Instant::now(),
             },
-            ws_stream: Mutex::new(ws_stream),
-            connected: AtomicBool::new(true),
-        })
+            ws_stream,
+        ))
     }
 
     /// Create from an accepted WebSocket connection (for server side).
@@ -89,8 +101,8 @@ impl WebSocketLink {
     ) -> Self {
         let link_type = if is_secure { "wss" } else { "ws" };
 
-        Self {
-            info: LinkInfo {
+        Self::new(
+            LinkInfo {
                 remote_key,
                 remote_addr,
                 local_addr,
@@ -98,9 +110,8 @@ impl WebSocketLink {
                 outbound: false,
                 established: Instant::now(),
             },
-            ws_stream: Mutex::new(ws_stream),
-            connected: AtomicBool::new(true),
-        }
+            ws_stream,
+        )
     }
 }
 
@@ -111,63 +122,50 @@ impl Link for WebSocketLink {
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        !self.closed.is_closed()
     }
 
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
-        let mut ws_stream = self.ws_stream.lock().await;
-
-        loop {
-            match ws_stream.next().await {
-                Some(Ok(Message::Binary(data))) => {
-                    // data is already Bytes, convert to Vec<u8>
-                    return Ok(data.into());
+        self.closed
+            .while_open(async {
+                let mut reader = self.reader.lock().await;
+                loop {
+                    match reader.next().await {
+                        Some(Ok(Message::Binary(data))) => return Ok(data.into()),
+                        Some(Ok(Message::Close(_))) | None => {
+                            self.closed.close();
+                            return Err(LinkError::Closed);
+                        }
+                        Some(Err(e)) => {
+                            self.closed.close();
+                            return Err(LinkError::Protocol(format!("WebSocket error: {e}")));
+                        }
+                        // Control frames are handled by tungstenite.
+                        Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                        Some(Ok(_)) => tracing::trace!("Ignoring non-binary WebSocket message"),
+                    }
                 }
-                Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {
-                    // Automatically handled by tungstenite, continue reading
-                    continue;
-                }
-                Some(Ok(Message::Close(_))) => {
-                    self.connected.store(false, Ordering::Relaxed);
-                    return Err(LinkError::Closed);
-                }
-                Some(Ok(_)) => {
-                    // Ignore text and other message types, yggdrasil only uses binary
-                    tracing::trace!("Ignoring non-binary WebSocket message");
-                    continue;
-                }
-                Some(Err(e)) => {
-                    self.connected.store(false, Ordering::Relaxed);
-                    return Err(LinkError::Protocol(format!("WebSocket error: {}", e)));
-                }
-                None => {
-                    self.connected.store(false, Ordering::Relaxed);
-                    return Err(LinkError::Closed);
-                }
-            }
-        }
+            })
+            .await
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), LinkError> {
-        let mut ws_stream = self.ws_stream.lock().await;
-        // Convert slice to Bytes for WebSocket Message
+        let mut writer = self.writer.lock().await;
         let bytes = bytes::Bytes::copy_from_slice(data);
-        ws_stream.send(Message::Binary(bytes)).await.map_err(|e| {
-            self.connected.store(false, Ordering::Relaxed);
-            LinkError::Protocol(format!("WebSocket write failed: {}", e))
-        })?;
-
-        Ok(())
+        writer.send(Message::Binary(bytes)).await.map_err(|e| {
+            self.closed.close();
+            LinkError::Protocol(format!("WebSocket write failed: {e}"))
+        })
     }
 
     async fn close(&self) -> Result<(), LinkError> {
-        self.connected.store(false, Ordering::Relaxed);
-        let mut ws_stream = self.ws_stream.lock().await;
-        ws_stream
-            .close(None)
+        self.closed.close();
+        self.writer
+            .lock()
             .await
-            .map_err(|e| LinkError::Protocol(format!("WebSocket close failed: {}", e)))?;
-        Ok(())
+            .send(Message::Close(None))
+            .await
+            .map_err(|e| LinkError::Protocol(format!("WebSocket close failed: {e}")))
     }
 }
 

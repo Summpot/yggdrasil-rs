@@ -85,7 +85,7 @@ async fn standalone_adapter_uses_the_complete_ygg_ws_client_handshake() {
         Callback, ErrorResponse, Request, Response,
     };
     use tokio_tungstenite::{MaybeTlsStream, accept_hdr_async};
-    use yggdrasil_link::{Link, LinkConfig, WebSocketLink};
+    use yggdrasil_link::{Link, LinkConfig, LinkError, WebSocketLink};
     use yggdrasil_types::PublicKey;
 
     struct CheckClientRequest;
@@ -128,12 +128,23 @@ async fn standalone_adapter_uses_the_complete_ygg_ws_client_handshake() {
         let client = client.unwrap();
         assert_eq!(client.info().remote_addr, addr);
         assert_eq!(client.info().link_type, "ws");
+        let mut reply = client.recv();
+        assert!(futures::poll!(&mut reply).is_pending());
         client.send(b"outbound").await.unwrap();
         assert_eq!(server.recv().await.unwrap(), b"outbound");
         server.send(b"inbound").await.unwrap();
-        assert_eq!(client.recv().await.unwrap(), b"inbound");
+        assert_eq!(reply.await.unwrap(), b"inbound");
+
+        let mut pending = client.recv();
+        let mut queued = client.recv();
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
         client.close().await.unwrap();
         assert!(!client.is_connected());
+        assert!(matches!(pending.await, Err(LinkError::Closed)));
+        assert!(matches!(queued.await, Err(LinkError::Closed)));
+        assert!(matches!(server.recv().await, Err(LinkError::Closed)));
+        assert!(!server.is_connected());
     })
     .await
     .unwrap();
