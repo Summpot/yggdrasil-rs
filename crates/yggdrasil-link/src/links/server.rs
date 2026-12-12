@@ -14,7 +14,7 @@ use crate::LinkError;
 use crate::tls::create_server_config;
 
 pub(super) struct Server {
-    identity: Arc<TlsIdentity>,
+    pub(super) identity: Arc<TlsIdentity>,
     listeners: Vec<Listener>,
 }
 

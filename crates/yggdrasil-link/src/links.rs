@@ -6,20 +6,20 @@
 //! - Handshake protocol execution
 //! - Peer connection lifecycle management
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
+mod admission;
 mod incoming;
 mod server;
 mod uri;
@@ -28,9 +28,8 @@ use uri::PeerUri;
 pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
 
 use crate::LinkError;
-use crate::handshake::perform_handshake;
 use crate::link::endpoint_for_log;
-use crate::peer_handler::{OutgoingPacket, PeerEvent, PeerHandler, create_peer_channels};
+use crate::peer_handler::{OutgoingPacket, PeerEvent};
 use crate::quic::create_client_endpoint;
 use crate::socks::{parse_socks_url, socks5_dial};
 use crate::stream::QuicBiStream;
@@ -158,15 +157,21 @@ pub struct LinkSummary {
 }
 
 /// Active link connection state.
-#[allow(dead_code)]
 struct LinkState {
     uri: String,
-    sintf: String,
     link_type: LinkType,
     protocol: String,
-    conn: Option<Arc<LinkConnection>>,
+    conn: Option<LinkConnection>,
     last_error: Option<String>,
     last_error_time: Option<Instant>,
+}
+
+impl LinkState {
+    fn active_for(&self, key: &PublicKey) -> bool {
+        self.conn.as_ref().is_some_and(|conn| {
+            conn.info.remote_key == *key && conn.metrics.alive.load(Ordering::Relaxed)
+        })
+    }
 }
 
 /// Callback for handling new peer connections.
@@ -192,7 +197,7 @@ pub struct PeerConnectedEvent {
 /// Links manager for all peer connections.
 pub struct Links {
     /// Our private key.
-    private_key: PrivateKey,
+    private_key: Arc<PrivateKey>,
     /// Our public key.
     public_key: PublicKey,
     server: RwLock<Option<server::Server>>,
@@ -201,7 +206,7 @@ pub struct Links {
     /// Channel for peer connection events.
     event_tx: mpsc::UnboundedSender<PeerConnectedEvent>,
     /// Allowed public keys (empty = allow all).
-    allowed_keys: RwLock<HashMap<[u8; 32], ()>>,
+    allowed_keys: RwLock<HashSet<PublicKey>>,
     /// Next peer port to allocate (shared across accept handlers).
     next_peer_port: AtomicU64,
 }
@@ -213,12 +218,12 @@ impl Links {
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
         let links = Self {
-            private_key,
+            private_key: Arc::new(private_key),
             public_key,
             server: RwLock::new(None),
             links: RwLock::new(HashMap::new()),
             event_tx,
-            allowed_keys: RwLock::new(HashMap::new()),
+            allowed_keys: RwLock::new(HashSet::new()),
             next_peer_port: AtomicU64::new(1), // Port 0 is reserved
         };
 
@@ -232,12 +237,10 @@ impl Links {
 
     /// Check whether we already have a live connection to the given public key.
     pub fn has_active_connection(&self, key: &PublicKey) -> bool {
-        let links = self.links.read();
-        links.values().any(|state| {
-            state.conn.as_ref().map_or(false, |conn| {
-                conn.info.remote_key == *key && conn.metrics.alive.load(Ordering::Relaxed)
-            })
-        })
+        self.links
+            .read()
+            .values()
+            .any(|state| state.active_for(key))
     }
 
     /// Remove a connection from the internal state and mark it as disconnected.
@@ -283,173 +286,7 @@ impl Links {
 
     /// Set allowed public keys (empty = allow all).
     pub fn set_allowed_keys(&self, keys: Vec<PublicKey>) {
-        let mut allowed = self.allowed_keys.write();
-        allowed.clear();
-        for key in keys {
-            allowed.insert(*key.as_bytes(), ());
-        }
-    }
-
-    /// Check if a public key is allowed.
-    fn is_key_allowed(&self, key: &PublicKey) -> bool {
-        let allowed = self.allowed_keys.read();
-        if allowed.is_empty() {
-            return true;
-        }
-        allowed.contains_key(key.as_bytes())
-    }
-
-    /// Run the Yggdrasil handshake on a connected byte stream and track the peer.
-    pub async fn adopt_stream<S>(
-        &self,
-        mut stream: S,
-        uri: String,
-        protocol: &str,
-        remote_addr: SocketAddr,
-        local_addr: SocketAddr,
-        sintf: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-        outbound: bool,
-    ) -> Result<PublicKey, LinkError>
-    where
-        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    {
-        if !self.is_running() {
-            return Err(LinkError::Protocol("not started".to_string()));
-        }
-
-        {
-            let links = self.links.read();
-            if let Some(state) = links.get(&uri) {
-                if state.conn.is_some() {
-                    return Err(LinkError::Protocol("already connected".to_string()));
-                }
-            }
-        }
-
-        let metadata = perform_handshake(&mut stream, &self.private_key, priority, password)
-            .await
-            .map_err(|e| LinkError::Protocol(e.to_string()))?;
-
-        if let Ok(options) = parse_link_uri_options(&uri) {
-            if !options.pinned_keys.is_empty()
-                && !options
-                    .pinned_keys
-                    .iter()
-                    .any(|k| k == &metadata.public_key)
-            {
-                return Err(LinkError::PinnedKey);
-            }
-        }
-
-        if !self.is_key_allowed(&metadata.public_key) {
-            return Err(LinkError::Protocol(format!(
-                "public key {} not in allowed list",
-                hex::encode(metadata.public_key.as_bytes())
-            )));
-        }
-
-        if self.has_active_connection(&metadata.public_key) {
-            return Err(LinkError::Protocol(
-                "duplicate connection already active".to_string(),
-            ));
-        }
-
-        let ipv6_addr = yggdrasil_address::addr_for_key(&metadata.public_key)
-            .map(|a| a.to_string())
-            .unwrap_or_default();
-        let effective_priority = std::cmp::max(priority, metadata.priority);
-        let peer_port = self.allocate_peer_port();
-        let remote_key = metadata.public_key.clone();
-
-        info!(
-            peer = %hex::encode(&metadata.public_key.as_bytes()[..8]),
-            addr = %ipv6_addr,
-            source = %local_addr,
-            peer_port = peer_port,
-            protocol = protocol,
-            outbound = outbound,
-            "Connected"
-        );
-
-        let metrics = Arc::new(LinkMetrics::new());
-
-        let info = LinkInfo {
-            uri: uri.clone(),
-            remote_key: remote_key.clone(),
-            remote_addr_v6: ipv6_addr.clone(),
-            remote_addr,
-            local_addr,
-            peer_port,
-            link_type,
-            protocol: protocol.to_string(),
-            outbound,
-            priority: effective_priority,
-            established: Instant::now(),
-            last_error: None,
-            last_error_time: None,
-        };
-
-        let (outgoing_tx, outgoing_rx, peer_event_tx, event_rx) = create_peer_channels();
-        let metrics_for_task = Arc::clone(&metrics);
-        let info_for_state = info.clone();
-        let private_key = self.private_key.clone();
-        let protocol_owned = protocol.to_string();
-        let sintf_owned = sintf.to_string();
-
-        let handle = tokio::spawn(async move {
-            let handler = PeerHandler::new(
-                stream,
-                private_key,
-                metadata.public_key,
-                peer_port,
-                outgoing_rx,
-                peer_event_tx,
-            )
-            .with_metrics(metrics_for_task.clone());
-
-            if let Err(e) = handler.run().await {
-                debug!(error = ?e, "Peer handler finished with error");
-            }
-
-            metrics_for_task.alive.store(false, Ordering::SeqCst);
-        });
-
-        {
-            let mut links = self.links.write();
-            links.insert(
-                uri.clone(),
-                LinkState {
-                    uri,
-                    sintf: sintf_owned,
-                    link_type,
-                    protocol: protocol_owned,
-                    conn: Some(Arc::new(LinkConnection {
-                        info: info_for_state,
-                        metrics,
-                        task: handle,
-                    })),
-                    last_error: None,
-                    last_error_time: None,
-                },
-            );
-        }
-
-        let _ = self.event_tx.send(PeerConnectedEvent {
-            public_key: remote_key.clone(),
-            ipv6_addr,
-            remote_addr,
-            local_addr,
-            priority: effective_priority,
-            outbound,
-            peer_port,
-            outgoing_tx,
-            event_rx,
-        });
-
-        Ok(remote_key)
+        *self.allowed_keys.write() = keys.into_iter().collect();
     }
 
     /// Keep retrying a configured peer with exponential backoff, matching Go.
@@ -465,7 +302,6 @@ impl Links {
             let mut map = self.links.write();
             map.entry(uri.clone()).or_insert_with(|| LinkState {
                 uri: uri.clone(),
-                sintf: sintf.clone(),
                 link_type: LinkType::Persistent,
                 protocol: endpoint.url.scheme().to_owned(),
                 conn: None,

@@ -10,17 +10,20 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
+use super::admission::Peer;
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::quic::{accept_stream, create_server_endpoint};
 use crate::stream::QuicBiStream;
 use crate::websocket::accept_ygg_websocket_or_health;
+use yggdrasil_types::PublicKey;
 
 struct Incoming {
     owner: Weak<Links>,
     protocol: String,
     priority: u8,
     password: Vec<u8>,
+    pins: Vec<PublicKey>,
 }
 
 impl Links {
@@ -80,6 +83,7 @@ impl Links {
             protocol,
             priority,
             password,
+            pins: Vec::new(),
         });
         self.register_listener(
             &identity,
@@ -118,6 +122,7 @@ impl Links {
             protocol: "quic".into(),
             priority: uri.options.priority,
             password: uri.options.password,
+            pins: Vec::new(),
         });
         self.register_listener(
             &identity,
@@ -155,6 +160,7 @@ impl Links {
             protocol: "unix".into(),
             priority: uri.options.priority,
             password: uri.options.password.clone(),
+            pins: uri.options.pinned_keys.clone(),
         });
         let original = uri.raw.clone();
         self.register_listener(&identity, None, &[&uri.raw, path], async move {
@@ -221,7 +227,7 @@ impl Incoming {
 
     async fn adopt<S>(
         &self,
-        stream: S,
+        mut stream: S,
         uri: String,
         remote: SocketAddr,
         local: SocketAddr,
@@ -229,21 +235,21 @@ impl Incoming {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let owner = self.owner.upgrade().ok_or(LinkError::Closed)?;
-        owner
-            .adopt_stream(
-                stream,
-                uri,
-                &self.protocol,
-                remote,
-                local,
-                "",
-                LinkType::Incoming,
-                self.priority,
-                &self.password,
-                false,
-            )
-            .await?;
+        // Hold no strong manager reference while waiting for the remote.
+        let owner = || self.owner.upgrade().ok_or(LinkError::Closed);
+        let pending = owner()?.prepare(Peer {
+            uri: &uri,
+            protocol: &self.protocol,
+            remote,
+            local,
+            link_type: LinkType::Incoming,
+            priority: self.priority,
+            password: &self.password,
+            pins: &self.pins,
+            outbound: false,
+        })?;
+        let metadata = pending.authenticate(&mut stream).await?;
+        owner()?.publish(pending, metadata, stream)?;
         Ok(())
     }
 }

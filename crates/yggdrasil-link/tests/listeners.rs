@@ -107,11 +107,13 @@ async fn stopping_a_listener_cancels_its_incomplete_handshakes() {
         .await
         .unwrap()
         .unwrap();
+    let weak = Arc::downgrade(&links);
     assert!(links.stop_listener(uri));
+    drop(links);
+    assert!(weak.upgrade().is_none(), "pending peer kept manager alive");
     let closed =
         tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut Vec::new())).await;
     assert!(closed.is_ok(), "handshake still owns the socket");
-    links.stop();
 }
 
 #[tokio::test]
