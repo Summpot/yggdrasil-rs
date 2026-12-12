@@ -1,14 +1,14 @@
 //! Per-connection protocol state. The stream loop owns framing and counters.
 
-use super::{LinkError, PeerEvent};
+use super::{LinkError, OutgoingPacket, PeerEvent};
 use std::time::Duration;
 use tokio::io::AsyncWrite;
 use tokio::time::Instant;
 use tracing::warn;
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 use yggdrasil_wire::{
-    FramedPacket, PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes, WireDecode, WireEncode,
-    WirePacketType, flush_writer, write_frame_with_payload,
+    FramedPacket, PathBroken, PathLookup, PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes,
+    Traffic, WireDecode, WirePacket, WirePacketType, flush_writer, write_frame_with_payload,
 };
 
 pub(super) struct PeerProtocol {
@@ -29,7 +29,7 @@ impl PeerProtocol {
     }
 
     pub(super) fn sending(&mut self, kind: WirePacketType) {
-        if kind == WirePacketType::ProtoSigReq {
+        if kind == RouterSigReq::TYPE {
             self.last_request = Some(Instant::now());
         }
     }
@@ -51,12 +51,12 @@ impl PeerProtocol {
         let payload = packet.payload;
         let event = match packet.packet_type {
             WirePacketType::Dummy | WirePacketType::KeepAlive => return Ok(None),
-            WirePacketType::ProtoSigReq => {
+            RouterSigReq::TYPE => {
                 let req = decode(&payload, "sig request")?;
                 self.reply(&req, writer).await?;
                 PeerEvent::SigRequest { from, req }
             }
-            WirePacketType::ProtoSigRes => {
+            RouterSigRes::TYPE => {
                 let res = decode(&payload, "sig response")?;
                 let rtt = self
                     .last_request
@@ -66,7 +66,7 @@ impl PeerProtocol {
                 // The router checks the response against its outstanding request.
                 PeerEvent::SigResponse { from, res, rtt }
             }
-            WirePacketType::ProtoAnnounce => {
+            RouterAnnounce::TYPE => {
                 let announce: RouterAnnounce = decode(&payload, "announce")?;
                 if !announce.check() {
                     warn!("Invalid router announcement, ignoring");
@@ -78,11 +78,11 @@ impl PeerProtocol {
                 from,
                 data: payload,
             },
-            WirePacketType::ProtoPathLookup => PeerEvent::PathLookup {
+            PathLookup::TYPE => PeerEvent::PathLookup {
                 from,
                 lookup: decode(&payload, "path lookup")?,
             },
-            WirePacketType::ProtoPathNotify => {
+            PathNotify::TYPE => {
                 let notify: PathNotify = decode(&payload, "path notify")?;
                 if !notify.check() {
                     warn!("Invalid path notify signature, ignoring");
@@ -90,11 +90,11 @@ impl PeerProtocol {
                 }
                 PeerEvent::PathNotify { from, notify }
             }
-            WirePacketType::ProtoPathBroken => PeerEvent::PathBroken {
+            PathBroken::TYPE => PeerEvent::PathBroken {
                 from,
                 broken: decode(&payload, "path broken")?,
             },
-            WirePacketType::Traffic => PeerEvent::Traffic {
+            Traffic::TYPE => PeerEvent::Traffic {
                 from,
                 traffic: decode(&payload, "traffic")?,
             },
@@ -108,10 +108,9 @@ impl PeerProtocol {
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), LinkError> {
         let res = RouterSigRes::signed(req.clone(), self.port, &self.remote, &self.local);
-        let mut payload = Vec::with_capacity(res.wire_size());
-        res.wire_encode(&mut payload)
+        let packet = OutgoingPacket::encode(&res)
             .map_err(|e| LinkError::Protocol(format!("Failed to encode sig response: {e:?}")))?;
-        write_frame_with_payload(writer, WirePacketType::ProtoSigRes, &payload)
+        write_frame_with_payload(writer, packet.packet_type, &packet.payload)
             .await
             .map_err(|e| LinkError::Protocol(format!("Failed to send sig response: {e:?}")))?;
         flush_writer(writer)

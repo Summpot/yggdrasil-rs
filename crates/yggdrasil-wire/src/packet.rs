@@ -8,6 +8,13 @@ use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature, WireError, siz
 use crate::encoding::*;
 use crate::types::WirePacketType;
 
+/// A self-contained message with a frame tag. Nested fields such as
+/// PathNotifyInfo have a codec but cannot be sent as a top-level packet.
+pub trait WirePacket: WireEncode + WireDecode {
+    /// Discriminator that must precede this packet's payload.
+    const TYPE: WirePacketType;
+}
+
 // Only consume a field once all its bytes are present. Each enclosing
 // message decides whether trailing bytes are valid.
 fn decode_key(data: &mut &[u8]) -> Result<PublicKey, WireError> {
@@ -55,6 +62,10 @@ impl RouterSigReq {
         encode_varint(out, self.seq);
         encode_varint(out, self.nonce);
     }
+}
+
+impl WirePacket for RouterSigReq {
+    const TYPE: WirePacketType = WirePacketType::ProtoSigReq;
 }
 
 impl WireEncode for RouterSigReq {
@@ -132,6 +143,10 @@ impl RouterSigRes {
     }
 }
 
+impl WirePacket for RouterSigRes {
+    const TYPE: WirePacketType = WirePacketType::ProtoSigRes;
+}
+
 impl WireEncode for RouterSigRes {
     fn wire_size(&self) -> usize {
         self.req.wire_size() + varint_size(self.port) + SIGNATURE_SIZE
@@ -174,6 +189,10 @@ impl RouterAnnounce {
         self.sig_res
             .check_signatures(&self.key, &self.parent, Some(&self.sig))
     }
+}
+
+impl WirePacket for RouterAnnounce {
+    const TYPE: WirePacketType = WirePacketType::ProtoAnnounce;
 }
 
 impl WireEncode for RouterAnnounce {
@@ -251,8 +270,12 @@ impl Traffic {
 
     /// Get the wire packet type for this packet.
     pub fn wire_type() -> WirePacketType {
-        WirePacketType::Traffic
+        Self::TYPE
     }
+}
+
+impl WirePacket for Traffic {
+    const TYPE: WirePacketType = WirePacketType::Traffic;
 }
 
 impl WireEncode for Traffic {
@@ -315,8 +338,12 @@ pub struct PathLookup {
 impl PathLookup {
     /// Get the wire packet type for this packet.
     pub fn wire_type() -> WirePacketType {
-        WirePacketType::ProtoPathLookup
+        Self::TYPE
     }
+}
+
+impl WirePacket for PathLookup {
+    const TYPE: WirePacketType = WirePacketType::ProtoPathLookup;
 }
 
 impl WireEncode for PathLookup {
@@ -439,8 +466,12 @@ impl PathNotify {
 
     /// Get the wire packet type for this packet.
     pub fn wire_type() -> WirePacketType {
-        WirePacketType::ProtoPathNotify
+        Self::TYPE
     }
+}
+
+impl WirePacket for PathNotify {
+    const TYPE: WirePacketType = WirePacketType::ProtoPathNotify;
 }
 
 impl WireEncode for PathNotify {
@@ -497,8 +528,12 @@ pub struct PathBroken {
 impl PathBroken {
     /// Get the wire packet type for this packet.
     pub fn wire_type() -> WirePacketType {
-        WirePacketType::ProtoPathBroken
+        Self::TYPE
     }
+}
+
+impl WirePacket for PathBroken {
+    const TYPE: WirePacketType = WirePacketType::ProtoPathBroken;
 }
 
 impl WireEncode for PathBroken {

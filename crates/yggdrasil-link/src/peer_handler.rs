@@ -13,10 +13,10 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, trace};
-use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
+use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, WireError};
 use yggdrasil_wire::{
     PathBroken, PathLookup, PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes, Traffic,
-    WirePacketType, flush_writer, read_frame, write_frame_with_payload,
+    WirePacket, WirePacketType, flush_writer, read_frame, write_frame_with_payload,
 };
 
 use crate::LinkError;
@@ -47,6 +47,19 @@ pub struct OutgoingPacket {
     pub packet_type: WirePacketType,
     /// The encoded payload.
     pub payload: Vec<u8>,
+}
+
+impl OutgoingPacket {
+    /// Encode the message with its declared frame tag. The public fields
+    /// also support already encoded payloads such as bloom filter updates.
+    pub fn encode<T: WirePacket>(message: &T) -> Result<Self, WireError> {
+        let mut payload = Vec::with_capacity(message.wire_size());
+        message.wire_encode(&mut payload)?;
+        Ok(Self {
+            packet_type: T::TYPE,
+            payload,
+        })
+    }
 }
 
 /// Event from a peer connection.

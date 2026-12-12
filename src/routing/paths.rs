@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, trace};
 use yggdrasil_link::OutgoingPacket;
 use yggdrasil_types::{PeerPort, PublicKey};
-use yggdrasil_wire::{PathBroken, PathLookup, PathNotify, PathNotifyInfo, Traffic, WirePacketType};
+use yggdrasil_wire::{PathBroken, PathLookup, PathNotify, PathNotifyInfo, Traffic};
 
 impl RoutingRuntime {
     /// Handle a PathLookup packet.
@@ -51,7 +51,7 @@ impl RoutingRuntime {
     /// Forward a PathNotify packet.
     pub fn forward_path_notify(&self, mut notify: PathNotify) {
         if let Some((next, tx)) = self.next_hop(&notify.path, &mut notify.watermark) {
-            delivery::best_effort(&tx, next, WirePacketType::ProtoPathNotify, &notify);
+            delivery::best_effort(&tx, next, &notify);
             return;
         }
 
@@ -89,7 +89,7 @@ impl RoutingRuntime {
     /// Forward a PathBroken packet.
     pub fn forward_path_broken(&self, mut broken: PathBroken) {
         if let Some((next, tx)) = self.next_hop(&broken.path, &mut broken.watermark) {
-            delivery::best_effort(&tx, next, WirePacketType::ProtoPathBroken, &broken);
+            delivery::best_effort(&tx, next, &broken);
             return;
         }
 
@@ -132,9 +132,9 @@ impl RoutingRuntime {
 
         // Keep the original for discovery. A directly connected destination
         // also gets an immediate copy on the wire, after the lookup.
-        let direct = self.sender(&dest).and_then(|tx| {
-            delivery::encode(WirePacketType::Traffic, &traffic).map(|packet| (tx, packet))
-        });
+        let direct = self
+            .sender(&dest)
+            .and_then(|tx| delivery::encode(&traffic).map(|packet| (tx, packet)));
         self.initiate_path_lookup(dest, Some(traffic));
         if let Some((tx, packet)) = direct {
             delivery::try_send(&tx, dest, packet);
@@ -146,7 +146,7 @@ impl RoutingRuntime {
     pub(super) fn forward_traffic(&self, mut traffic: Traffic) {
         if let Some((next, tx)) = self.next_hop(&traffic.path, &mut traffic.watermark) {
             debug!(peer = %hex::encode(&next.as_bytes()[..8]), dest = %hex::encode(&traffic.dest.as_bytes()[..8]), "Forwarding traffic to next hop");
-            delivery::best_effort(&tx, next, WirePacketType::Traffic, &traffic);
+            delivery::best_effort(&tx, next, &traffic);
         } else {
             debug!(dest = %hex::encode(&traffic.dest.as_bytes()[..8]), "Dropping traffic with no route");
         }
@@ -173,7 +173,7 @@ impl RoutingRuntime {
         };
         for peer in hops {
             if let Some(tx) = self.sender(&peer) {
-                delivery::best_effort(&tx, peer, WirePacketType::ProtoPathLookup, lookup);
+                delivery::best_effort(&tx, peer, lookup);
             }
         }
     }
@@ -221,7 +221,7 @@ mod tests {
     use yggdrasil::Core;
     use yggdrasil_routing::{RoutingBloom, WireBloom};
     use yggdrasil_types::PrivateKey;
-    use yggdrasil_wire::{WireDecode, WireEncode};
+    use yggdrasil_wire::{WireDecode, WireEncode, WirePacketType};
 
     fn encode_bloom(bloom: &RoutingBloom) -> Vec<u8> {
         let mut encoded = Vec::new();

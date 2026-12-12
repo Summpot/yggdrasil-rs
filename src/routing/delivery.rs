@@ -4,7 +4,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::debug;
 use yggdrasil_link::OutgoingPacket;
 use yggdrasil_types::PublicKey;
-use yggdrasil_wire::{RouterAnnounce, RouterSigReq, WireEncode, WirePacketType};
+use yggdrasil_wire::{RouterAnnounce, RouterSigReq, WirePacket, WirePacketType};
 
 pub(super) type Targeted<T> = (PublicKey, mpsc::Sender<OutgoingPacket>, T);
 
@@ -14,27 +14,21 @@ pub(super) struct Updates {
     pub blooms: Vec<Targeted<Vec<u8>>>,
 }
 
-pub(super) fn encode(kind: WirePacketType, message: &impl WireEncode) -> Option<OutgoingPacket> {
-    let mut payload = Vec::new();
-    if let Err(error) = message.wire_encode(&mut payload) {
-        debug!(?kind, %error, "Failed to encode peer packet");
-        return None;
-    }
-    Some(OutgoingPacket {
-        packet_type: kind,
-        payload,
-    })
+pub(super) fn encode<T: WirePacket>(message: &T) -> Option<OutgoingPacket> {
+    OutgoingPacket::encode(message)
+        .inspect_err(|error| debug!(kind = ?T::TYPE, %error, "Failed to encode peer packet"))
+        .ok()
 }
 
 impl Updates {
     pub(super) async fn dispatch(self) {
         for (peer, tx, req) in self.sig_requests {
-            if let Some(packet) = encode(WirePacketType::ProtoSigReq, &req) {
+            if let Some(packet) = encode(&req) {
                 required(tx, peer, packet).await;
             }
         }
         for (peer, tx, ann) in self.announcements {
-            if let Some(packet) = encode(WirePacketType::ProtoAnnounce, &ann) {
+            if let Some(packet) = encode(&ann) {
                 required(tx, peer, packet).await;
             }
         }
@@ -62,10 +56,9 @@ async fn required(tx: mpsc::Sender<OutgoingPacket>, peer: PublicKey, packet: Out
 pub(super) fn best_effort(
     tx: &mpsc::Sender<OutgoingPacket>,
     peer: PublicKey,
-    kind: WirePacketType,
-    message: &impl WireEncode,
+    message: &impl WirePacket,
 ) {
-    let Some(packet) = encode(kind, message) else {
+    let Some(packet) = encode(message) else {
         return;
     };
     try_send(tx, peer, packet);
@@ -105,11 +98,11 @@ mod tests {
             dest: key,
             from: vec![],
         };
-        best_effort(&tx, key, WirePacketType::ProtoPathLookup, &path);
+        best_effort(&tx, key, &path);
         assert_eq!(rx.try_recv().unwrap().payload, [1]);
         assert!(rx.try_recv().is_err());
         drop(rx);
-        best_effort(&tx, key, WirePacketType::ProtoPathLookup, &path);
+        best_effort(&tx, key, &path);
     }
 
     #[tokio::test]
