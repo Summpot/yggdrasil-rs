@@ -234,3 +234,21 @@ async fn only_first_signature_response_consumes_the_elapsed_time() {
         );
     }
 }
+
+#[tokio::test]
+async fn failed_keepalive_flush_notifies_disconnect_even_if_reads_stay_pending() {
+    let (reader, _open) = duplex(64);
+    let (writer, closed) = duplex(64);
+    drop(closed);
+    let stream = tokio::io::join(reader, writer);
+    let (_tx, rx, events, mut received) = create_peer_channels();
+    let key = PublicKey::from([3; 32]);
+    let peer = PeerHandler::new(stream, PrivateKey::generate(), key, 42, rx, events);
+    tokio::time::timeout(Duration::from_secs(5), peer.run())
+        .await
+        .expect("lost write half must retire this peer")
+        .unwrap();
+    assert!(matches!(received.try_recv().unwrap(),
+        PeerEvent::Disconnected{key:k,peer_port:42,error:Some(_)} if k==key));
+    assert!(received.try_recv().is_err());
+}

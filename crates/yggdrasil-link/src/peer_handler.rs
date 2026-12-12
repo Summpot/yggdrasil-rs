@@ -144,33 +144,31 @@ where
             let frame = read_frame(&mut reader);
             tokio::pin!(frame);
             let packet = loop {
-                tokio::select! {
+                let outgoing = tokio::select! {
                     incoming = &mut frame => match incoming {
                         Ok(packet) => break packet,
                         Err(e) => break 'connection format!("{e:?}"),
                     },
-                    Some(outgoing) = outgoing_rx.recv() => {
-                        if let Some(metrics) = &self.metrics {
-                            metrics.tx.fetch_add(outgoing.payload.len() as u64, Ordering::Relaxed);
-                        }
-                        protocol.sending(outgoing.packet_type);
-                        if let Err(e) = write_frame_with_payload(&mut writer, outgoing.packet_type, &outgoing.payload).await {
-                            break 'connection format!("{e:?}");
-                        }
-                        if let Err(e) = flush_writer(&mut writer).await {
-                            break 'connection format!("flush error: {e:?}");
-                        }
-                    }
+                    Some(outgoing) = outgoing_rx.recv() => outgoing,
                     _ = keep_alive.tick() => {
                         trace!("Sending keep-alive");
-                        if let Err(e) = write_frame_with_payload(&mut writer, WirePacketType::KeepAlive, &[]).await {
-                            debug!(error = ?e, "Failed to send keep-alive");
-                            return Ok(());
-                        }
-                        if let Err(e) = flush_writer(&mut writer).await {
-                            debug!(error = ?e, "Failed to flush writer");
-                        }
+                        OutgoingPacket { packet_type: WirePacketType::KeepAlive, payload: Vec::new() }
                     }
+                };
+                if let Some(metrics) = &self.metrics {
+                    metrics
+                        .tx
+                        .fetch_add(outgoing.payload.len() as u64, Ordering::Relaxed);
+                }
+                protocol.sending(outgoing.packet_type);
+                if let Err(e) =
+                    write_frame_with_payload(&mut writer, outgoing.packet_type, &outgoing.payload)
+                        .await
+                {
+                    break 'connection format!("{e:?}");
+                }
+                if let Err(e) = flush_writer(&mut writer).await {
+                    break 'connection format!("flush error: {e:?}");
                 }
             };
             trace!(packet_type = ?packet.packet_type, payload_len = packet.payload.len(), "Received packet from peer");
