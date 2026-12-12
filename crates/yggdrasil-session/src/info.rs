@@ -140,14 +140,9 @@ impl SessionInfo {
 
     /// Handle a session ack message.
     pub fn handle_ack(&mut self, ack: &SessionAck) -> bool {
-        if ack.inner.seq <= self.seq {
-            return false;
-        }
-        self.handle_update(&ack.inner);
-        true
+        self.handle_init(&ack.inner)
     }
 
-    /// Handle a session update (from init or ack).
     fn handle_update(&mut self, init: &SessionInit) {
         self.current = init.current;
         self.next = init.next;

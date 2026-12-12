@@ -1,0 +1,137 @@
+//! Session transitions observable through the manager API.
+use std::time::Duration;
+
+use yggdrasil_session::{HandleResult, SESSION_TIMEOUT, SessionManager, WriteResult};
+use yggdrasil_types::PrivateKey;
+
+#[test]
+fn pending_messages_replace_each_other_then_promote_once() {
+    let a = PrivateKey::generate();
+    let b = PrivateKey::generate();
+    let (alice, bob) = (a.public_key(), b.public_key());
+    let sender = SessionManager::new(a);
+    let receiver = SessionManager::new(b);
+
+    let pending = |msg: &[u8]| {
+        let WriteResult::NeedInit { dest, init } = sender.write_to(bob, msg.to_vec()) else {
+            panic!("not pending")
+        };
+        assert_eq!(dest, bob);
+        init
+    };
+    let init = pending(b"earlier");
+    let second = pending(b"latest");
+    assert_eq!(init.seq, second.seq);
+    assert_eq!(init.current, second.current);
+    assert!(sender.get_session(&bob).is_none());
+    assert!(sender.list_sessions().is_empty());
+
+    let data = sender.encrypt_init(&bob, &init).unwrap();
+    let HandleResult::SendAck {
+        dest,
+        ack,
+        buffered_data,
+    } = receiver.handle_data(&alice, &data)
+    else {
+        panic!("no ack")
+    };
+    assert_eq!(dest, alice);
+    assert!(buffered_data.is_none());
+    assert!(matches!(
+        receiver.handle_data(&alice, &data),
+        HandleResult::Ignored
+    ));
+    let ack = receiver.encrypt_ack(&alice, &ack).unwrap();
+    let HandleResult::SendBuffered { dest, data } = sender.handle_data(&bob, &ack) else {
+        panic!("missing buffered data")
+    };
+    assert_eq!(dest, bob);
+    assert_eq!(data, b"latest");
+    assert!(matches!(
+        sender.handle_data(&bob, &ack),
+        HandleResult::Ignored
+    ));
+    let WriteResult::Send { data } = sender.write_to(bob, data) else {
+        panic!("still pending")
+    };
+    let mut damaged = data.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        receiver.handle_data(&alice, &damaged),
+        HandleResult::Error
+    ));
+    assert!(
+        matches!(receiver.handle_data(&alice, &data), HandleResult::Received { payload } if payload == b"latest")
+    );
+    assert!(matches!(
+        receiver.handle_data(&alice, &data),
+        HandleResult::Error
+    ));
+    assert_eq!(receiver.list_sessions()[0].rx_bytes, 6);
+    assert_eq!(sender.list_sessions()[0].tx_bytes, 6);
+
+    let active = sender.get_session(&bob).unwrap();
+    active.write().last_activity -= SESSION_TIMEOUT + Duration::from_secs(1);
+    sender.cleanup();
+    assert!(sender.get_session(&bob).is_none());
+    assert_ne!(pending(b"fresh").seq, init.seq);
+}
+
+#[test]
+fn wrong_group_does_not_establish_or_consume_a_pending_session() {
+    let a = PrivateKey::generate();
+    let b = PrivateKey::generate();
+    let (alice, bob) = (a.public_key(), b.public_key());
+    let sender = SessionManager::with_group_password(a, "one");
+    let receiver = SessionManager::with_group_password(b, "two");
+    let WriteResult::NeedInit { init, .. } = sender.write_to(bob, vec![1]) else {
+        panic!()
+    };
+    let WriteResult::NeedInit { init: pending, .. } = receiver.write_to(alice, vec![2]) else {
+        panic!()
+    };
+    let data = sender.encrypt_init(&bob, &init).unwrap();
+    assert!(matches!(
+        receiver.handle_data(&alice, &data),
+        HandleResult::Error
+    ));
+    assert!(receiver.get_session(&alice).is_none());
+    let WriteResult::NeedInit { init: retry, .. } = receiver.write_to(alice, vec![3]) else {
+        panic!()
+    };
+    assert_eq!(pending.seq, retry.seq);
+}
+
+#[test]
+fn competing_acks_release_the_pending_message_exactly_once() {
+    let a = PrivateKey::generate();
+    let b = PrivateKey::generate();
+    let (alice, bob) = (a.public_key(), b.public_key());
+    let sender = SessionManager::new(a);
+    let receiver = SessionManager::new(b);
+    let WriteResult::NeedInit { init, .. } = sender.write_to(bob, vec![42]) else {
+        panic!()
+    };
+    let data = sender.encrypt_init(&bob, &init).unwrap();
+    let HandleResult::SendAck { ack, .. } = receiver.handle_data(&alice, &data) else {
+        panic!()
+    };
+    let ack = receiver.encrypt_ack(&alice, &ack).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let deliver = || {
+        barrier.wait();
+        match sender.handle_data(&bob, &ack) {
+            HandleResult::SendBuffered { data, .. } => {
+                assert_eq!(data, [42]);
+                1
+            }
+            HandleResult::Ignored => 0,
+            _ => panic!("unexpected Ack result"),
+        }
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(deliver);
+        let second = deliver();
+        assert_eq!(first.join().unwrap() + second, 1);
+    });
+}
