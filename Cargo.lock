@@ -3386,6 +3386,7 @@ dependencies = [
  "anyhow",
  "clap",
  "comfy-table",
+ "futures",
  "hex",
  "parking_lot",
  "rustls",

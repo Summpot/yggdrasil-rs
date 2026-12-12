@@ -28,6 +28,7 @@ yggdrasil-multicast.workspace = true
 yggdrasil-tun.workspace = true
 tokio = { workspace = true, features = ["full"] }
 parking_lot.workspace = true
+futures.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true

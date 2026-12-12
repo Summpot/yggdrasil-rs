@@ -1,5 +1,8 @@
 //! Required router updates wait for capacity. Transit packets and path
 //! discovery are best effort and must leave a full queue untouched.
+use std::collections::HashMap;
+
+use futures::future::join_all;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tracing::debug;
 use yggdrasil_link::OutgoingPacket;
@@ -22,34 +25,50 @@ pub(super) fn encode<T: WirePacket>(message: &T) -> Option<OutgoingPacket> {
 
 impl Updates {
     pub(super) async fn dispatch(self) {
+        // One batch binds a single sender per key under the router lock. Only
+        // allocate a backlog for full queues. Once a stream is waiting, keep
+        // later messages behind its first unsent packet.
+        let mut waiting =
+            HashMap::<PublicKey, (mpsc::Sender<OutgoingPacket>, Vec<OutgoingPacket>)>::new();
+        let mut deliver = |peer, tx: mpsc::Sender<OutgoingPacket>, packet| {
+            if let Some((bound, packets)) = waiting.get_mut(&peer) {
+                debug_assert!(bound.same_channel(&tx));
+                packets.push(packet);
+            } else if let Some(packet) = enqueue(&tx, peer, packet) {
+                waiting.insert(peer, (tx, vec![packet]));
+            }
+        };
         for (peer, tx, req) in self.sig_requests {
             if let Some(packet) = encode(&req) {
-                required(tx, peer, packet).await;
+                deliver(peer, tx, packet);
             }
         }
         for (peer, tx, ann) in self.announcements {
             if let Some(packet) = encode(&ann) {
-                required(tx, peer, packet).await;
+                deliver(peer, tx, packet);
             }
         }
         for (peer, tx, payload) in self.blooms {
-            required(
-                tx,
+            deliver(
                 peer,
+                tx,
                 OutgoingPacket {
                     packet_type: WirePacketType::ProtoBloomFilter,
                     payload,
                 },
-            )
-            .await;
+            );
         }
-    }
-}
 
-async fn required(tx: mpsc::Sender<OutgoingPacket>, peer: PublicKey, packet: OutgoingPacket) {
-    let kind = packet.packet_type;
-    if tx.send(packet).await.is_err() {
-        debug!(peer = %hex::encode(&peer.as_bytes()[..8]), ?kind, "Peer channel closed");
+        // Wait concurrently without detaching sends from the dispatching task.
+        join_all(waiting.into_iter().map(|(peer, (tx, packets))| async move {
+            for packet in packets {
+                let kind = packet.packet_type;
+                if tx.send(packet).await.is_err() {
+                    debug!(peer = %hex::encode(&peer.as_bytes()[..8]), ?kind, "Peer channel closed");
+                    break;
+                }
+            }
+        })).await;
     }
 }
 
@@ -65,14 +84,23 @@ pub(super) fn best_effort(
 }
 
 pub(super) fn try_send(tx: &mpsc::Sender<OutgoingPacket>, peer: PublicKey, packet: OutgoingPacket) {
-    let kind = packet.packet_type;
+    if let Some(packet) = enqueue(tx, peer, packet) {
+        debug!(peer = %hex::encode(&peer.as_bytes()[..8]), kind=?packet.packet_type, "Dropping packet due to backpressure");
+    }
+}
+
+/// Return the original packet only if the sender can retry it.
+fn enqueue(
+    tx: &mpsc::Sender<OutgoingPacket>,
+    peer: PublicKey,
+    packet: OutgoingPacket,
+) -> Option<OutgoingPacket> {
     match tx.try_send(packet) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) => {
-            debug!(peer = %hex::encode(&peer.as_bytes()[..8]), ?kind, "Dropping packet due to backpressure");
-        }
-        Err(TrySendError::Closed(_)) => {
-            debug!(peer = %hex::encode(&peer.as_bytes()[..8]), ?kind, "Peer channel closed");
+        Ok(()) => None,
+        Err(TrySendError::Full(packet)) => Some(packet),
+        Err(TrySendError::Closed(packet)) => {
+            debug!(peer = %hex::encode(&peer.as_bytes()[..8]), kind=?packet.packet_type, "Peer channel closed");
+            None
         }
     }
 }
@@ -135,5 +163,69 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_full_queue_cannot_delay_updates_for_another_peer() {
+        let blocked = PrivateKey::generate().public_key();
+        let ready = PrivateKey::generate().public_key();
+        let (slow, mut slow_rx) = mpsc::channel(1);
+        let (fast, mut fast_rx) = mpsc::channel(1);
+        slow.try_send(OutgoingPacket {
+            packet_type: WirePacketType::Dummy,
+            payload: vec![],
+        })
+        .unwrap();
+        let updates = Updates {
+            sig_requests: vec![
+                (blocked, slow.clone(), RouterSigReq::new(1, 1)),
+                (ready, fast.clone(), RouterSigReq::new(2, 2)),
+            ],
+            announcements: vec![],
+            blooms: vec![(blocked, slow, vec![1]), (ready, fast, vec![2])],
+        };
+        let dispatch = tokio::spawn(updates.dispatch());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(
+                fast_rx.recv().await.unwrap().packet_type,
+                WirePacketType::ProtoSigReq
+            );
+            assert_eq!(fast_rx.recv().await.unwrap().payload, [2]);
+        })
+        .await
+        .expect("a slow peer blocked another peer");
+        assert!(!dispatch.is_finished());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            assert_eq!(
+                slow_rx.recv().await.unwrap().packet_type,
+                WirePacketType::Dummy
+            );
+            assert_eq!(
+                slow_rx.recv().await.unwrap().packet_type,
+                WirePacketType::ProtoSigReq
+            );
+            assert_eq!(slow_rx.recv().await.unwrap().payload, [1]);
+            dispatch.await.unwrap();
+        })
+        .await
+        .expect("deferred control updates did not drain");
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_blocked_updates_with_their_dispatcher() {
+        let key = PublicKey::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        let actions = Updates {
+            sig_requests: vec![],
+            announcements: vec![],
+            blooms: vec![(key, tx.clone(), vec![1]), (key, tx, vec![2])],
+        };
+        {
+            let mut dispatch = std::pin::pin!(actions.dispatch());
+            assert!(futures::poll!(&mut dispatch).is_pending());
+        }
+        assert_eq!(rx.try_recv().unwrap().payload, [1]);
+        assert!(rx.is_closed());
+        assert!(rx.try_recv().is_err());
     }
 }
