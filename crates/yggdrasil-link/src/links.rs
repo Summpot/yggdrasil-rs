@@ -7,14 +7,12 @@
 //! - Peer connection lifecycle management
 
 use std::collections::HashMap;
-use std::net::{SocketAddr, SocketAddrV6};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use parking_lot::RwLock;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -23,7 +21,9 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, trace, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
+mod server;
 mod uri;
+pub use server::LinksListenerFactory;
 use uri::PeerUri;
 pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
 
@@ -34,7 +34,7 @@ use crate::peer_handler::{OutgoingPacket, PeerEvent, PeerHandler, create_peer_ch
 use crate::quic::{create_client_endpoint, create_server_endpoint};
 use crate::socks::{parse_socks_url, socks5_dial};
 use crate::stream::QuicBiStream;
-use crate::tls::{create_insecure_client_config, create_server_config};
+use crate::tls::create_insecure_client_config;
 use crate::websocket::{accept_ygg_websocket_or_health, connect_ygg_websocket};
 
 /// Link connection type.
@@ -195,20 +195,9 @@ pub struct Links {
     private_key: PrivateKey,
     /// Our public key.
     public_key: PublicKey,
-    /// Running state.
-    running: AtomicBool,
+    server: RwLock<Option<server::Server>>,
     /// Active links by URI.
     links: RwLock<HashMap<String, LinkState>>,
-    /// Listener addresses.
-    listeners: RwLock<Vec<SocketAddr>>,
-    /// Accept-loop tasks keyed by listen URI, bound address, or interface.
-    listener_tasks: RwLock<HashMap<String, tokio::task::AbortHandle>>,
-    /// TLS configuration for server.
-    tls_acceptor: Arc<RwLock<Option<TlsAcceptor>>>,
-    /// Self-signed certificate reused by TLS, WSS, and QUIC listeners.
-    tls_cert: RwLock<Option<CertificateDer<'static>>>,
-    /// PKCS#8 bytes for the TLS private key (`PrivateKeyDer` is not `Clone`).
-    tls_key: RwLock<Option<Vec<u8>>>,
     /// Channel for peer connection events.
     event_tx: mpsc::UnboundedSender<PeerConnectedEvent>,
     /// Allowed public keys (empty = allow all).
@@ -226,13 +215,8 @@ impl Links {
         let links = Self {
             private_key,
             public_key,
-            running: AtomicBool::new(false),
+            server: RwLock::new(None),
             links: RwLock::new(HashMap::new()),
-            listeners: RwLock::new(Vec::new()),
-            listener_tasks: RwLock::new(HashMap::new()),
-            tls_acceptor: Arc::new(RwLock::new(None)),
-            tls_cert: RwLock::new(None),
-            tls_key: RwLock::new(None),
             event_tx,
             allowed_keys: RwLock::new(HashMap::new()),
             next_peer_port: Arc::new(AtomicU64::new(1)), // Port 0 is reserved
@@ -320,69 +304,6 @@ impl Links {
         allowed.contains_key(key.as_bytes())
     }
 
-    /// Start the links manager.
-    pub async fn start(&self) -> Result<(), LinkError> {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return Err(LinkError::Protocol("already started".to_string()));
-        }
-
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        // Generate self-signed TLS certificate
-        let (cert, key) = generate_self_signed_cert(&self.public_key)?;
-        let key_bytes = match &key {
-            PrivateKeyDer::Pkcs8(pkcs8) => pkcs8.secret_pkcs8_der().to_vec(),
-            _ => {
-                return Err(LinkError::Tls(
-                    "expected PKCS#8 TLS private key".to_string(),
-                ));
-            }
-        };
-        *self.tls_cert.write() = Some(cert.clone());
-        *self.tls_key.write() = Some(key_bytes);
-        let server_config = create_server_config(cert, key)?;
-        *self.tls_acceptor.write() = Some(TlsAcceptor::from(server_config));
-
-        info!("Links manager started");
-        Ok(())
-    }
-
-    fn tls_identity(&self) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), LinkError> {
-        let cert = self
-            .tls_cert
-            .read()
-            .clone()
-            .ok_or_else(|| LinkError::Protocol("TLS not configured".to_string()))?;
-        let key_bytes = self
-            .tls_key
-            .read()
-            .clone()
-            .ok_or_else(|| LinkError::Protocol("TLS not configured".to_string()))?;
-        Ok((cert, PrivateKeyDer::Pkcs8(key_bytes.into())))
-    }
-
-    fn tls_acceptor(&self) -> Result<TlsAcceptor, LinkError> {
-        self.tls_acceptor
-            .read()
-            .clone()
-            .ok_or_else(|| LinkError::Protocol("TLS not configured".to_string()))
-    }
-
-    /// Stop the links manager.
-    pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        let mut tasks = self.listener_tasks.write();
-        for (_, handle) in tasks.drain() {
-            handle.abort();
-        }
-        info!("Links manager stopped");
-    }
-
-    /// Check if the manager is running.
-    pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
-    }
-
     /// Start a TLS listener on the given address.
     /// Returns the actual port that was bound.
     pub async fn listen(
@@ -391,22 +312,11 @@ impl Links {
         sintf: &str,
         password: &[u8],
     ) -> Result<u16, LinkError> {
-        if !self.is_running() {
-            return Err(LinkError::Protocol("not started".to_string()));
-        }
-
-        let acceptor = {
-            let guard = self.tls_acceptor.read();
-            guard
-                .clone()
-                .ok_or_else(|| LinkError::Protocol("TLS not configured".to_string()))?
-        };
-
+        let identity = self.identity()?;
+        let acceptor = identity.acceptor.clone();
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let actual_port = local_addr.port();
-
-        self.listeners.write().push(local_addr);
 
         info!(addr = %local_addr, "TLS listener started");
 
@@ -418,7 +328,7 @@ impl Links {
         let peer_port_allocator = self.peer_port_allocator();
         let links = Arc::clone(self);
 
-        let handle = tokio::spawn(async move {
+        let accept = async move {
             Self::accept_loop(
                 links,
                 listener,
@@ -431,15 +341,17 @@ impl Links {
                 peer_port_allocator,
             )
             .await;
-        });
-        self.register_listener_task(
+        };
+        self.register_listener(
+            &identity,
+            Some(local_addr),
             &[
-                &format!("tls://{local_addr}"),
                 sintf,
-                &format!("{}", local_addr),
+                &format!("tls://{local_addr}"),
+                &local_addr.to_string(),
             ],
-            &handle,
-        );
+            accept,
+        )?;
 
         Ok(actual_port)
     }
@@ -453,23 +365,23 @@ impl Links {
         let port = match protocol.as_str() {
             "tls" => {
                 let socket = endpoint.resolve()?;
-                self.listen(socket, "", &options.password).await?
+                self.listen(socket, uri, &options.password).await?
             }
             "tcp" => {
                 let socket = endpoint.resolve()?;
-                self.listen_tcp(socket, options).await?
+                self.listen_tcp(uri, socket, options).await?
             }
             "quic" => {
                 let socket = endpoint.resolve()?;
-                self.listen_quic(socket, options).await?
+                self.listen_quic(uri, socket, options).await?
             }
             "ws" => {
                 let socket = endpoint.resolve()?;
-                self.listen_ws(socket, false, options).await?
+                self.listen_ws(uri, socket, false, options).await?
             }
             "wss" => {
                 let socket = endpoint.resolve()?;
-                self.listen_ws(socket, true, options).await?
+                self.listen_ws(uri, socket, true, options).await?
             }
             #[cfg(unix)]
             "unix" => self.listen_unix(&endpoint).await?,
@@ -484,44 +396,24 @@ impl Links {
                 )));
             }
         };
-        self.alias_listener_key(uri, port, &protocol);
         Ok(port)
-    }
-
-    fn alias_listener_key(&self, uri: &str, port: u16, protocol: &str) {
-        let addrs: Vec<String> = self
-            .listeners
-            .read()
-            .iter()
-            .filter(|a| a.port() == port)
-            .map(|a| format!("{protocol}://{a}"))
-            .collect();
-        let mut tasks = self.listener_tasks.write();
-        for bound in addrs {
-            if let Some(handle) = tasks.get(&bound).cloned() {
-                tasks.insert(uri.to_string(), handle);
-                break;
-            }
-        }
     }
 
     async fn listen_tcp(
         self: &Arc<Self>,
+        uri: &str,
         addr: SocketAddr,
         options: &LinkUriOptions,
     ) -> Result<u16, LinkError> {
-        if !self.is_running() {
-            return Err(LinkError::Protocol("not started".to_string()));
-        }
+        let identity = self.identity()?;
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        self.listeners.write().push(local_addr);
         info!(addr = %local_addr, "TCP listener started");
 
         let links = Arc::clone(self);
         let password = options.password.clone();
         let priority = options.priority;
-        let handle = tokio::spawn(async move {
+        let accept = async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, remote_addr)) => {
@@ -550,26 +442,26 @@ impl Links {
                     }
                 }
             }
-        });
-        self.register_listener_task(
-            &[&format!("tcp://{local_addr}"), &format!("{local_addr}")],
-            &handle,
-        );
+        };
+        self.register_listener(
+            &identity,
+            Some(local_addr),
+            &[uri, &format!("tcp://{local_addr}"), &local_addr.to_string()],
+            accept,
+        )?;
         Ok(local_addr.port())
     }
 
     async fn listen_ws(
         self: &Arc<Self>,
+        uri: &str,
         addr: SocketAddr,
         secure: bool,
         options: &LinkUriOptions,
     ) -> Result<u16, LinkError> {
-        if !self.is_running() {
-            return Err(LinkError::Protocol("not started".to_string()));
-        }
+        let identity = self.identity()?;
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
-        self.listeners.write().push(local_addr);
         let protocol = if secure { "wss" } else { "ws" };
         info!(addr = %local_addr, protocol, "WebSocket listener started");
 
@@ -577,11 +469,11 @@ impl Links {
         let password = options.password.clone();
         let priority = options.priority;
         let acceptor = if secure {
-            Some(self.tls_acceptor()?)
+            Some(identity.acceptor.clone())
         } else {
             None
         };
-        let handle = tokio::spawn(async move {
+        let accept = async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, remote_addr)) => {
@@ -647,35 +539,36 @@ impl Links {
                     }
                 }
             }
-        });
-        self.register_listener_task(
+        };
+        self.register_listener(
+            &identity,
+            Some(local_addr),
             &[
+                uri,
                 &format!("{protocol}://{local_addr}"),
-                &format!("{local_addr}"),
+                &local_addr.to_string(),
             ],
-            &handle,
-        );
+            accept,
+        )?;
         Ok(local_addr.port())
     }
 
     async fn listen_quic(
         self: &Arc<Self>,
+        uri: &str,
         addr: SocketAddr,
         options: &LinkUriOptions,
     ) -> Result<u16, LinkError> {
-        if !self.is_running() {
-            return Err(LinkError::Protocol("not started".to_string()));
-        }
-        let (cert, key) = self.tls_identity()?;
-        let endpoint = create_server_endpoint(addr, cert, key)?;
+        let identity = self.identity()?;
+        let endpoint =
+            create_server_endpoint(addr, identity.cert.clone(), identity.key.clone_key())?;
         let local_addr = endpoint.local_addr()?;
-        self.listeners.write().push(local_addr);
         info!(addr = %local_addr, "QUIC listener started");
 
         let links = Arc::clone(self);
         let password = options.password.clone();
         let priority = options.priority;
-        let handle = tokio::spawn(async move {
+        let accept = async move {
             while let Some(incoming) = endpoint.accept().await {
                 let links = Arc::clone(&links);
                 let password = password.clone();
@@ -718,19 +611,23 @@ impl Links {
                     }
                 });
             }
-        });
-        self.register_listener_task(
-            &[&format!("quic://{local_addr}"), &format!("{local_addr}")],
-            &handle,
-        );
+        };
+        self.register_listener(
+            &identity,
+            Some(local_addr),
+            &[
+                uri,
+                &format!("quic://{local_addr}"),
+                &local_addr.to_string(),
+            ],
+            accept,
+        )?;
         Ok(local_addr.port())
     }
 
     #[cfg(unix)]
     async fn listen_unix(self: &Arc<Self>, endpoint: &PeerUri) -> Result<u16, LinkError> {
-        if !self.is_running() {
-            return Err(LinkError::Protocol("not started".to_string()));
-        }
+        let identity = self.identity()?;
         let uri = &endpoint.raw;
         let options = &endpoint.options;
         let path = endpoint.unix_path()?;
@@ -741,7 +638,7 @@ impl Links {
         let password = options.password.clone();
         let priority = options.priority;
         let uri_owned = uri.to_string();
-        let handle = tokio::spawn(async move {
+        let accept = async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, _addr)) => {
@@ -775,8 +672,8 @@ impl Links {
                     }
                 }
             }
-        });
-        self.register_listener_task(&[uri, path], &handle);
+        };
+        self.register_listener(&identity, None, &[uri, path], accept)?;
         Ok(0)
     }
 
@@ -1553,33 +1450,6 @@ impl Links {
         }
     }
 
-    /// Get listener addresses.
-    pub fn get_listeners(&self) -> Vec<SocketAddr> {
-        self.listeners.read().clone()
-    }
-
-    /// Stop a listener previously started by `listen` / `listen_uri`.
-    ///
-    /// `key` may be the original listen URI, the bound `host:port`, or the
-    /// multicast interface name.
-    pub fn stop_listener(&self, key: &str) -> bool {
-        let mut tasks = self.listener_tasks.write();
-        let mut matched = Vec::new();
-        for k in tasks.keys() {
-            if k == key || k.ends_with(&format!("|{key}")) || k.starts_with(key) {
-                matched.push(k.clone());
-            }
-        }
-        let mut stopped = false;
-        for k in matched {
-            if let Some(handle) = tasks.remove(&k) {
-                handle.abort();
-                stopped = true;
-            }
-        }
-        stopped
-    }
-
     /// Add RX/TX bytes on live links (tests and rate-tick proof).
     pub fn add_test_bytes(&self, rx: u64, tx: u64) {
         let links = self.links.read();
@@ -1597,16 +1467,6 @@ impl Links {
         for state in links.values() {
             if let Some(c) = &state.conn {
                 c.metrics.tick_rates(Duration::from_millis(0));
-            }
-        }
-    }
-
-    fn register_listener_task(&self, keys: &[&str], task: &JoinHandle<()>) {
-        let abort = task.abort_handle();
-        let mut tasks = self.listener_tasks.write();
-        for key in keys {
-            if !key.is_empty() {
-                tasks.insert((*key).to_string(), abort.clone());
             }
         }
     }
@@ -1636,77 +1496,6 @@ fn down_persistent_summary(state: &LinkState) -> LinkSummary {
         tx_rate: 0,
         alive: false,
         rtt_us: 0,
-    }
-}
-
-/// Generate a self-signed certificate for TLS.
-fn generate_self_signed_cert(
-    _public_key: &PublicKey,
-) -> Result<
-    (
-        CertificateDer<'static>,
-        rustls::pki_types::PrivateKeyDer<'static>,
-    ),
-    LinkError,
-> {
-    use rcgen::{CertificateParams, KeyPair};
-
-    // Generate a new key pair for the certificate
-    // Note: Yggdrasil-go uses the Ed25519 key directly, but rustls requires different key types
-    // We generate an ECDSA key for TLS (this is just for transport encryption, not node identity)
-    let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .map_err(|e| LinkError::Tls(format!("failed to generate key pair: {}", e)))?;
-
-    let mut params = CertificateParams::new(vec!["yggdrasil".to_string()])
-        .map_err(|e| LinkError::Tls(format!("failed to create cert params: {}", e)))?;
-
-    // Set a reasonable validity period
-    params.not_before = time::OffsetDateTime::now_utc();
-    params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365 * 10);
-
-    let cert = params
-        .self_signed(&key_pair)
-        .map_err(|e| LinkError::Tls(format!("failed to generate certificate: {}", e)))?;
-
-    let cert_der = CertificateDer::from(cert.der().to_vec());
-    let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-        rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
-    );
-
-    Ok((cert_der, key_der))
-}
-
-/// Wrapper that implements the ListenerFactory trait for Links.
-/// This allows the multicast module to create TLS listeners via the Links manager.
-pub struct LinksListenerFactory {
-    links: Arc<Links>,
-}
-
-impl LinksListenerFactory {
-    /// Create a new listener factory wrapping the Links manager.
-    pub fn new(links: Arc<Links>) -> Self {
-        Self { links }
-    }
-}
-
-#[async_trait]
-impl yggdrasil_multicast::ListenerFactory for LinksListenerFactory {
-    async fn listen(
-        &self,
-        addr: SocketAddrV6,
-        interface: &str,
-        password: &[u8],
-        _priority: u8,
-    ) -> Result<u16, Box<dyn std::error::Error + Send + Sync>> {
-        let port = self
-            .links
-            .listen(SocketAddr::V6(addr), interface, password)
-            .await?;
-        Ok(port)
-    }
-
-    async fn stop_listener(&self, interface: &str) {
-        self.links.stop_listener(interface);
     }
 }
 
