@@ -153,33 +153,43 @@ impl Link for TlsServerLink {
     }
 }
 
-/// Create a default TLS client configuration that skips certificate verification.
-/// This is used for self-signed certificates in Yggdrasil.
-/// Supports SSLKEYLOGFILE environment variable for Wireshark decryption via rustls.
-pub fn create_insecure_client_config() -> Arc<rustls::ClientConfig> {
-    let mut config = rustls::ClientConfig::builder()
+// Shared transport policy. QUIC consumes the raw configs, while the TLS
+// stream API also supports explicit key logging via SSLKEYLOGFILE.
+pub(crate) fn peer_client_config() -> rustls::ClientConfig {
+    rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureServerVerifier))
-        .with_no_client_auth();
+        .with_no_client_auth()
+}
 
-    // Enable key logging via rustls' built-in SSLKEYLOGFILE support
+/// Create a TLS client configuration for the self-signed peering transport.
+///
+/// Certificate chains and TLS signatures are not verified here. The caller
+/// must authenticate the peer separately. Supports SSLKEYLOGFILE.
+pub fn create_insecure_client_config() -> Arc<rustls::ClientConfig> {
+    let mut config = peer_client_config();
     config.key_log = Arc::new(rustls::KeyLogFile::new());
 
     Arc::new(config)
 }
 
+pub(crate) fn peer_server_config(
+    cert: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+) -> Result<rustls::ServerConfig, LinkError> {
+    rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .map_err(|e| LinkError::Tls(e.to_string()))
+}
+
 /// Create a TLS server configuration with the given certificate and key.
-/// Supports SSLKEYLOGFILE environment variable for Wireshark decryption via rustls.
+/// Supports SSLKEYLOGFILE for stream TLS.
 pub fn create_server_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<rustls::ServerConfig>, LinkError> {
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .map_err(|e| LinkError::Tls(e.to_string()))?;
-
-    // Enable key logging via rustls' built-in SSLKEYLOGFILE support
+    let mut config = peer_server_config(cert, key)?;
     config.key_log = Arc::new(rustls::KeyLogFile::new());
 
     Ok(Arc::new(config))
@@ -232,5 +242,23 @@ impl rustls::client::danger::ServerCertVerifier for InsecureServerVerifier {
             rustls::SignatureScheme::RSA_PSS_SHA512,
             rustls::SignatureScheme::ED25519,
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    #[test]
+    fn shared_configs_used_by_quic_do_not_request_key_logging() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+        let server = peer_server_config(cert.cert.der().clone(), key.into()).unwrap();
+        let client = peer_client_config();
+        for label in ["CLIENT_HANDSHAKE_TRAFFIC_SECRET", "SERVER_TRAFFIC_SECRET_0"] {
+            assert!(!client.key_log.will_log(label));
+            assert!(!server.key_log.will_log(label));
+        }
     }
 }
