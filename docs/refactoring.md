@@ -105,7 +105,32 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   A successful admin removal cancels retries for the exact original URI.
   Defer changing the existing error for a down peer or introducing distinct
   removal by interface. Both change how callers identify a peer.
-- [ ] Isolate routing, discovery and TUN changes from daemon orchestration.
+- [x] Reject a non-empty allowlist that contains no valid key before binding.
+  Keep config round trips, mixed lists and the existing application to
+  inbound and outbound links. Limiting it to inbound links as implied by
+  the help text needs an explicit policy decision.
+- [x] Bind the port, sender and last signature request to one registration.
+  A stale disconnect previously removed the new port. Control messages
+  now await channel capacity without holding a lock or calling Tokio's
+  blocking sender. Forwarding and path probes stay best effort. Tests
+  exercise backpressure, replacement during dispatch and closed streams.
+- [x] Split session delivery from route discovery and avoid copying encrypted
+  packets into temporary buffers. Check first-packet delivery, replay,
+  signed path acceptance, loop prevention and bloom filtering without TUN.
+- [x] Check the declared minimum toolchain in CI. The original locked
+  service-manager → which → home chain selected 0.5.12 requiring Rust
+  1.88. With only home adjusted to 0.5.11, Rust 1.85.1 checked all workspace
+  targets and features on Windows.
+- [x] Publish admin state after binding. Stop closes keepalive sessions and
+  waits for the listener. Test failed bind, immediate restart and last drop.
+- [x] Keep daemon wiring separate from CLI, discovery, admin, peers and TUN.
+  Direct signal waiting avoids a lost wakeup. Cancel background reads before
+  device teardown. Weak session callbacks and scoped tasks release the core.
+  Real TCP loopback with a group password, nodeinfo, remote debug queries
+  and disconnect passed 25 consecutive times per OS. Rerun with
+  `cargo test --locked -p yggdrasil --bin yggdrasil loopback_peers_exchange`.
+- [ ] Review address and route prefixes, IPv6 boundaries and TUN state.
+- [ ] Review routing selection, signed paths, bloom and pathfinder state.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
 
 The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
