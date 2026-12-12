@@ -88,24 +88,23 @@ impl Links {
         priority: u8,
         password: Vec<u8>,
     ) -> Result<u16, LinkError> {
-        let identity = Arc::clone(&admission.identity);
         let acceptor =
-            matches!(protocol.as_str(), "tls" | "wss").then(|| identity.acceptor.clone());
+            matches!(protocol.as_str(), "tls" | "wss").then(|| admission.identity.acceptor.clone());
         let listener = TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
         let bound = format!("{protocol}://{local}");
-        let incoming = Arc::new(Incoming {
-            admission,
-            protocol,
-            priority,
-            password,
-            pins: Vec::new(),
-        });
         self.register_listener(
-            &identity,
+            admission,
             Some(local),
             &[alias, &bound, &local.to_string()],
-            async move {
+            move |admission| async move {
+                let incoming = Arc::new(Incoming {
+                    admission,
+                    protocol,
+                    priority,
+                    password,
+                    pins: Vec::new(),
+                });
                 let mut pending = JoinSet::new();
                 loop {
                     let (stream, remote) = match listener.accept().await {
@@ -130,22 +129,24 @@ impl Links {
     async fn listen_quic(self: &Arc<Self>, uri: PeerUri) -> Result<u16, LinkError> {
         let admission = self.task_admission()?;
         let addr = uri.resolve().await?;
-        let identity = Arc::clone(&admission.identity);
-        let endpoint =
-            create_server_endpoint(addr, identity.cert.clone(), identity.key.clone_key())?;
+        let endpoint = create_server_endpoint(
+            addr,
+            admission.identity.cert.clone(),
+            admission.identity.key.clone_key(),
+        )?;
         let local = endpoint.local_addr()?;
-        let incoming = Arc::new(Incoming {
-            admission,
-            protocol: "quic".into(),
-            priority: uri.options.priority,
-            password: uri.options.password,
-            pins: Vec::new(),
-        });
         self.register_listener(
-            &identity,
+            admission,
             Some(local),
             &[&uri.raw, &format!("quic://{local}"), &local.to_string()],
-            async move {
+            move |admission| async move {
+                let incoming = Arc::new(Incoming {
+                    admission,
+                    protocol: "quic".into(),
+                    priority: uri.options.priority,
+                    password: uri.options.password,
+                    pins: Vec::new(),
+                });
                 let mut pending = JoinSet::new();
                 while let Some(connecting) = endpoint.accept().await {
                     let incoming = Arc::clone(&incoming);
@@ -170,35 +171,39 @@ impl Links {
     #[cfg(unix)]
     fn listen_unix(self: &Arc<Self>, uri: PeerUri) -> Result<u16, LinkError> {
         let admission = self.task_admission()?;
-        let identity = Arc::clone(&admission.identity);
-        let path = uri.unix_path()?;
-        let listener = crate::unix::bind_listener(std::path::Path::new(path))?;
-        let incoming = Arc::new(Incoming {
-            admission,
-            protocol: "unix".into(),
-            priority: uri.options.priority,
-            password: uri.options.password.clone(),
-            pins: uri.options.pinned_keys.clone(),
-        });
+        let path = uri.unix_path()?.to_owned();
+        let listener = crate::unix::bind_listener(std::path::Path::new(&path))?;
         let original = uri.raw.clone();
-        self.register_listener(&identity, None, &[&uri.raw, path], async move {
-            let mut pending = JoinSet::new();
-            loop {
-                let (stream, _) = match listener.accept().await {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        warn!(error = %e, "Unix accept error");
-                        break;
-                    }
-                };
-                let incoming = Arc::clone(&incoming);
-                let uri = original.clone();
-                spawn_handshake(&mut pending, async move {
-                    let addr = super::unix_placeholder_addr();
-                    incoming.adopt(stream, uri, addr, addr).await
+        self.register_listener(
+            admission,
+            None,
+            &[&uri.raw, &path],
+            move |admission| async move {
+                let incoming = Arc::new(Incoming {
+                    admission,
+                    protocol: "unix".into(),
+                    priority: uri.options.priority,
+                    password: uri.options.password,
+                    pins: uri.options.pinned_keys,
                 });
-            }
-        })?;
+                let mut pending = JoinSet::new();
+                loop {
+                    let (stream, _) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            warn!(error = %e, "Unix accept error");
+                            break;
+                        }
+                    };
+                    let incoming = Arc::clone(&incoming);
+                    let uri = original.clone();
+                    spawn_handshake(&mut pending, async move {
+                        let addr = super::unix_placeholder_addr();
+                        incoming.adopt(stream, uri, addr, addr).await
+                    });
+                }
+            },
+        )?;
         info!(path, "Unix listener started");
         Ok(0)
     }
@@ -284,4 +289,59 @@ fn spawn_handshake(
             debug!(%error, "Incoming connection failed");
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::VersionMetadata;
+    use tokio::io::{AsyncWriteExt, duplex};
+    use yggdrasil_types::PrivateKey;
+
+    #[tokio::test]
+    async fn retired_listener_cannot_publish_a_ready_handshake() {
+        let (links, mut events) = Links::new(PrivateKey::generate());
+        let links = Arc::new(links);
+        links.start().await.unwrap();
+        let admission = links.task_admission().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let manager = Arc::clone(&links);
+        links
+            .register_listener(
+                admission,
+                None,
+                &["retiring"],
+                move |admission| async move {
+                    let incoming = Incoming {
+                        admission,
+                        protocol: "tcp".into(),
+                        priority: 0,
+                        password: Vec::new(),
+                        pins: Vec::new(),
+                    };
+                    let (local, mut remote) = duplex(4096);
+                    let addr = "127.0.0.1:1".parse().unwrap();
+                    let mut attempt = Box::pin(incoming.adopt(local, "test".into(), addr, addr));
+                    assert!(futures::poll!(&mut attempt).is_pending());
+
+                    // Aborting the listener cannot preempt a poll already in progress.
+                    // The reply is immediately readable before the next task yield.
+                    assert!(manager.stop_listener("retiring"));
+                    let key = PrivateKey::generate();
+                    let response = VersionMetadata::with_key(key.public_key(), 0)
+                        .encode(&key, &[])
+                        .unwrap();
+                    remote.write_all(&response).await.unwrap();
+                    tx.send(attempt.await).unwrap();
+                },
+            )
+            .unwrap();
+        assert!(
+            rx.await.unwrap().is_err(),
+            "retired listener registered a peer"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(links.is_running());
+        assert_eq!(links.connection_count(), 0);
+    }
 }

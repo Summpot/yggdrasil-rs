@@ -10,6 +10,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::info;
 
 use super::Links;
+use super::admission::Admission;
 use crate::LinkError;
 use crate::tls::create_server_config;
 
@@ -28,6 +29,14 @@ struct Listener {
     addr: Option<SocketAddr>,
     aliases: Vec<String>,
     task: JoinHandle<()>,
+}
+
+impl Server {
+    pub(super) fn owns_listener(&self, id: tokio::task::Id) -> bool {
+        self.listeners
+            .iter()
+            .any(|l| l.task.id() == id && !l.task.is_finished())
+    }
 }
 
 impl Drop for Server {
@@ -83,18 +92,21 @@ impl Links {
             .ok_or_else(|| LinkError::Protocol("not started".into()))
     }
 
-    pub(super) fn register_listener(
+    pub(super) fn register_listener<F>(
         &self,
-        identity: &Arc<TlsIdentity>,
+        admission: Admission<'static>,
         addr: Option<SocketAddr>,
         aliases: &[&str],
-        accept: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), LinkError> {
+        accept: impl FnOnce(Admission<'static>) -> F + Send + 'static,
+    ) -> Result<(), LinkError>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let mut server = self.server.write();
         // A stop/restart could have happened while bind was pending.
         let server = server
             .as_mut()
-            .filter(|server| Arc::ptr_eq(&server.identity, identity))
+            .filter(|server| Arc::ptr_eq(&server.identity, &admission.identity))
             .ok_or_else(|| LinkError::Protocol("not started".into()))?;
         server.listeners.retain(|l| !l.task.is_finished());
         server.listeners.push(Listener {
@@ -104,7 +116,9 @@ impl Links {
                 .filter(|s| !s.is_empty())
                 .map(|s| (*s).to_owned())
                 .collect(),
-            task: tokio::spawn(accept),
+            task: tokio::spawn(
+                async move { accept(admission.for_listener(tokio::task::id())).await },
+            ),
         });
         Ok(())
     }
@@ -223,12 +237,13 @@ mod tests {
     async fn a_late_bind_cannot_join_a_restarted_manager() {
         let (links, _rx) = Links::new(PrivateKey::generate());
         links.start().await.unwrap();
-        let old = links.identity().unwrap();
+        let links = Arc::new(links);
+        let old = links.task_admission().unwrap();
         links.stop();
         links.start().await.unwrap();
         assert!(
             links
-                .register_listener(&old, None, &["old"], async {})
+                .register_listener(old, None, &["old"], |_| async {})
                 .is_err()
         );
         assert!(!links.stop_listener("old"));

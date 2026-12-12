@@ -34,6 +34,7 @@ pub(super) struct Peer<'a> {
 /// Background I/O must not keep the manager (and its own task) alive.
 pub(super) struct Admission<'a> {
     owner: Owner<'a>,
+    listener: Option<tokio::task::Id>,
     pub(super) identity: Arc<TlsIdentity>,
 }
 
@@ -43,6 +44,11 @@ enum Owner<'a> {
 }
 
 impl Admission<'_> {
+    pub(super) fn for_listener(mut self, listener: tokio::task::Id) -> Self {
+        self.listener = Some(listener);
+        self
+    }
+
     /// Only synchronous work can borrow the registry. Check the generation
     /// under the same read lock used to exclude stop during publication.
     fn current<T>(&self, run: impl FnOnce(&Links) -> Result<T, LinkError>) -> Result<T, LinkError> {
@@ -55,11 +61,12 @@ impl Admission<'_> {
             }
         };
         let server = links.server.read();
-        if !server
+        let live = server
             .as_ref()
-            .is_some_and(|s| Arc::ptr_eq(&s.identity, &self.identity))
-        {
-            return Err(LinkError::Protocol("not started".into()));
+            .filter(|s| Arc::ptr_eq(&s.identity, &self.identity))
+            .ok_or_else(|| LinkError::Protocol("not started".into()))?;
+        if self.listener.is_some_and(|id| !live.owns_listener(id)) {
+            return Err(LinkError::Closed);
         }
         run(links)
     }
@@ -105,6 +112,7 @@ impl Links {
         Ok(Admission {
             owner: Owner::Caller(self),
             identity: self.identity()?,
+            listener: None,
         })
     }
 
@@ -112,6 +120,7 @@ impl Links {
         Ok(Admission {
             owner: Owner::Task(Arc::downgrade(self)),
             identity: self.identity()?,
+            listener: None,
         })
     }
 
