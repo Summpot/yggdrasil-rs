@@ -10,6 +10,7 @@ use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use tokio::sync::Mutex;
 use yggdrasil_types::PublicKey;
 
+use crate::framed::frame_len;
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
 /// A QUIC link.
@@ -73,13 +74,11 @@ impl QuicLink {
 
         // Accept an incoming bidirectional stream. Close connections that do
         // not open a stream within 5 seconds so the listener is not blocked.
-        let (send_stream, recv_stream) = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            connection.accept_bi(),
-        )
-        .await
-        .map_err(|_| LinkError::Timeout)?
-        .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {}", e)))?;
+        let (send_stream, recv_stream) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), connection.accept_bi())
+                .await
+                .map_err(|_| LinkError::Timeout)?
+                .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {}", e)))?;
 
         Ok(Self {
             info: LinkInfo {
@@ -115,25 +114,18 @@ impl Link for QuicLink {
             return Err(LinkError::Closed);
         }
 
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
+        let len = frame_len(data.len(), self.config.max_message_size)?;
         let mut stream = self.send_stream.lock().await;
 
         // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
         stream
             .write_all(&len.to_be_bytes())
             .await
-            .map_err(|e| LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+            .map_err(|e| LinkError::Io(std::io::Error::other(e)))?;
         stream
             .write_all(data)
             .await
-            .map_err(|e| LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
+            .map_err(|e| LinkError::Io(std::io::Error::other(e)))?;
 
         Ok(())
     }
@@ -149,26 +141,17 @@ impl Link for QuicLink {
         let mut len_buf = [0u8; 2];
         stream.read_exact(&mut len_buf).await.map_err(|e| match e {
             quinn::ReadExactError::FinishedEarly(_) => LinkError::Closed,
-            quinn::ReadExactError::ReadError(e) => {
-                LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
-            }
+            quinn::ReadExactError::ReadError(e) => LinkError::Io(std::io::Error::other(e)),
         })?;
         let len = u16::from_be_bytes(len_buf) as usize;
 
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
+        frame_len(len, self.config.max_message_size)?;
 
         // Read message
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).await.map_err(|e| match e {
             quinn::ReadExactError::FinishedEarly(_) => LinkError::Closed,
-            quinn::ReadExactError::ReadError(e) => {
-                LinkError::Io(std::io::Error::new(std::io::ErrorKind::Other, e))
-            }
+            quinn::ReadExactError::ReadError(e) => LinkError::Io(std::io::Error::other(e)),
         })?;
 
         Ok(buf)

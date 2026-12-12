@@ -2,6 +2,7 @@
 //!
 //! This crate provides link layer abstractions for various transport protocols.
 
+mod framed;
 pub mod handshake;
 pub mod link;
 pub mod links;

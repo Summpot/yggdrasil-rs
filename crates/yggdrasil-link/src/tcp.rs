@@ -1,23 +1,19 @@
 //! TCP link implementation.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 use yggdrasil_types::PublicKey;
 
+use crate::framed::FramedStream;
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
 /// A TCP link.
 pub struct TcpLink {
     info: LinkInfo,
-    stream: Mutex<TcpStream>,
-    connected: AtomicBool,
-    config: LinkConfig,
+    stream: FramedStream<TcpStream>,
 }
 
 impl TcpLink {
@@ -40,9 +36,7 @@ impl TcpLink {
                 outbound,
                 established: Instant::now(),
             },
-            stream: Mutex::new(stream),
-            connected: AtomicBool::new(true),
-            config,
+            stream: FramedStream::new(stream, config.max_message_size),
         })
     }
 
@@ -68,62 +62,18 @@ impl Link for TcpLink {
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.stream.send(data).await
     }
 
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-
-        Ok(buf)
+        self.stream.recv().await
     }
 
     async fn close(&self) -> Result<(), LinkError> {
-        self.connected.store(false, Ordering::Release);
-        let mut stream = self.stream.lock().await;
-        stream.shutdown().await?;
-        Ok(())
+        self.stream.close().await
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.stream.is_connected()
     }
 }

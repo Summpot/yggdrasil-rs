@@ -1,0 +1,149 @@
+//! Public length-prefixed adapters use a different envelope from peer frames.
+use std::time::Duration;
+
+use rustls::pki_types::PrivatePkcs8KeyDer;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use yggdrasil_link::{
+    Link, LinkConfig, LinkError, TcpLink, TlsClientLink, TlsServerLink,
+    create_insecure_client_config, create_server_config,
+};
+use yggdrasil_types::PublicKey;
+
+fn config() -> LinkConfig {
+    LinkConfig {
+        max_message_size: 257,
+        ..Default::default()
+    }
+}
+
+async fn exchange(a: &dyn Link, b: &dyn Link) {
+    assert!(a.info().outbound);
+    assert!(!b.info().outbound);
+    for len in [0, 1, 256, 257] {
+        let data = vec![3; len];
+        a.send(&data).await.unwrap();
+        assert_eq!(b.recv().await.unwrap(), data);
+        b.send(&data).await.unwrap();
+        assert_eq!(a.recv().await.unwrap(), data);
+    }
+    assert!(matches!(
+        a.send(&[0; 258]).await,
+        Err(LinkError::MessageTooLarge {
+            size: 258,
+            max: 257
+        })
+    ));
+    a.close().await.unwrap();
+    assert!(!a.is_connected());
+    assert!(matches!(a.recv().await, Err(LinkError::Closed)));
+    assert!(matches!(a.send(&[0; 258]).await, Err(LinkError::Closed)));
+}
+
+#[tokio::test]
+async fn tcp_length_prefix_and_read_limit() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = TcpLink::connect(
+        listener.local_addr().unwrap(),
+        PublicKey::default(),
+        config(),
+    )
+    .await
+    .unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    link.send(&[7; 256]).await.unwrap();
+    let mut frame = [0; 258];
+    stream.read_exact(&mut frame).await.unwrap();
+    assert_eq!(&frame[..2], [1, 0]);
+    assert_eq!(&frame[2..], [7; 256]);
+    stream.write_all(&[0, 0, 1, 2]).await.unwrap();
+    assert_eq!(link.recv().await.unwrap(), Vec::<u8>::new());
+    let result = tokio::time::timeout(Duration::from_secs(1), link.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(LinkError::MessageTooLarge {
+            size: 258,
+            max: 257
+        })
+    ));
+}
+
+#[tokio::test]
+async fn tls_adapters_exchange_in_both_directions() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let acceptor =
+        TlsAcceptor::from(create_server_config(cert.cert.der().clone(), key.into()).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = TlsClientLink::connect(
+        addr,
+        PublicKey::default(),
+        config(),
+        create_insecure_client_config(),
+        "localhost",
+    );
+    let server = async {
+        let (tcp, remote) = listener.accept().await.unwrap();
+        TlsServerLink::new(
+            acceptor.accept(tcp).await.unwrap(),
+            PublicKey::default(),
+            remote,
+            addr,
+            config(),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (client, server) = tokio::join!(client, server);
+        exchange(&client.unwrap(), &server).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_adapters_exchange_in_both_directions() {
+    let (a, b) = tokio::net::UnixStream::pair().unwrap();
+    let a = yggdrasil_link::UnixLink::new(a, PublicKey::default(), true, config());
+    let b = yggdrasil_link::UnixLink::new(b, PublicKey::default(), false, config());
+    tokio::time::timeout(Duration::from_secs(5), exchange(&a, &b))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_oversized_setting_cannot_wrap_the_wire_length() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = LinkConfig {
+        max_message_size: 100_000,
+        ..Default::default()
+    };
+    let link = TcpLink::connect(listener.local_addr().unwrap(), PublicKey::default(), config)
+        .await
+        .unwrap();
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let large = vec![42; 65_536];
+    let result = tokio::time::timeout(Duration::from_secs(3), link.send(&large))
+        .await
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(LinkError::MessageTooLarge {
+            size: 65_536,
+            max: 65_535
+        })
+    ));
+    let (sent, frame) = tokio::join!(link.send(&large[..65_535]), async {
+        let mut frame = vec![0; 65_537];
+        stream.read_exact(&mut frame).await.unwrap();
+        frame
+    });
+    sent.unwrap();
+    assert_eq!(&frame[..2], [0xff, 0xff]);
+    assert_eq!(&frame[2..], &large[..65_535]);
+}

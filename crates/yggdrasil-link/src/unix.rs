@@ -2,19 +2,14 @@
 //!
 //! This module provides link implementation over Unix domain sockets.
 
-#[cfg(unix)]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
-#[cfg(unix)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Mutex;
 use yggdrasil_types::PublicKey;
 
+use crate::framed::FramedStream;
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
 /// Bind a filesystem socket in a directory controlled by the caller.
@@ -44,15 +39,11 @@ pub fn bind_listener(path: &Path) -> std::io::Result<UnixListener> {
 }
 
 /// A Unix socket link (only available on Unix platforms).
-#[cfg(unix)]
 pub struct UnixLink {
     info: LinkInfo,
-    stream: Mutex<UnixStream>,
-    connected: AtomicBool,
-    config: LinkConfig,
+    stream: FramedStream<UnixStream>,
 }
 
-#[cfg(unix)]
 impl UnixLink {
     /// Create a new Unix socket link from an established connection.
     pub fn new(
@@ -74,9 +65,7 @@ impl UnixLink {
                 outbound,
                 established: Instant::now(),
             },
-            stream: Mutex::new(stream),
-            connected: AtomicBool::new(true),
-            config,
+            stream: FramedStream::new(stream, config.max_message_size),
         }
     }
 
@@ -95,7 +84,6 @@ impl UnixLink {
     }
 }
 
-#[cfg(unix)]
 #[async_trait]
 impl Link for UnixLink {
     fn info(&self) -> &LinkInfo {
@@ -103,77 +91,19 @@ impl Link for UnixLink {
     }
 
     async fn send(&self, data: &[u8]) -> Result<(), LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        if data.len() > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: data.len(),
-                max: self.config.max_message_size,
-            });
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Write length prefix (2 bytes, big endian)
-        let len = data.len() as u16;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(data).await?;
-        stream.flush().await?;
-
-        Ok(())
+        self.stream.send(data).await
     }
 
     async fn recv(&self) -> Result<Vec<u8>, LinkError> {
-        if !self.connected.load(Ordering::Acquire) {
-            return Err(LinkError::Closed);
-        }
-
-        let mut stream = self.stream.lock().await;
-
-        // Read length prefix
-        let mut len_buf = [0u8; 2];
-        stream.read_exact(&mut len_buf).await?;
-        let len = u16::from_be_bytes(len_buf) as usize;
-
-        if len > self.config.max_message_size {
-            return Err(LinkError::MessageTooLarge {
-                size: len,
-                max: self.config.max_message_size,
-            });
-        }
-
-        // Read message
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).await?;
-
-        Ok(buf)
+        self.stream.recv().await
     }
 
     async fn close(&self) -> Result<(), LinkError> {
-        self.connected.store(false, Ordering::Release);
-        let mut stream = self.stream.lock().await;
-        stream.shutdown().await?;
-        Ok(())
+        self.stream.close().await
     }
 
     fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
-    }
-}
-
-// Provide a stub implementation for non-Unix platforms
-#[cfg(not(unix))]
-pub struct UnixLink {
-    _private: (),
-}
-
-#[cfg(not(unix))]
-impl UnixLink {
-    /// Unix sockets are not available on this platform.
-    pub fn new(_stream: (), _remote_key: PublicKey, _outbound: bool, _config: LinkConfig) -> Self {
-        panic!("Unix sockets are not available on this platform")
+        self.stream.is_connected()
     }
 }
 
