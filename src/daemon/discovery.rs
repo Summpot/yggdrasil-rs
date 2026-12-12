@@ -1,5 +1,8 @@
 //! Map discovery configuration and dial the peers it finds.
-use std::sync::Arc;
+use futures::stream::{FuturesUnordered, StreamExt};
+use std::collections::HashSet;
+use std::sync::{Arc, Weak};
+use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use yggdrasil::{Core, NodeConfig};
 use yggdrasil_link::{Links, LinksListenerFactory};
@@ -38,7 +41,7 @@ pub(super) async fn start(
     }
 
     let mc_config = MulticastConfig::new(interfaces);
-    let (multicast, mut peer_rx) = Multicast::new(*core.public_key(), mc_config);
+    let (multicast, peer_rx) = Multicast::new(*core.public_key(), mc_config);
 
     let multicast = Arc::new(multicast);
 
@@ -57,27 +60,43 @@ pub(super) async fn start(
     tracing::info!("Multicast module started");
 
     if let Some(links) = links {
-        let links = Arc::downgrade(links);
-        tasks.spawn(async move {
-            let mut dials = JoinSet::new();
-            loop {
-                let event = tokio::select! {
-                    event = peer_rx.recv() => match event {
-                        Some(event) => event,
-                        None => return,
-                    },
-                    _ = dials.join_next(), if !dials.is_empty() => continue,
-                };
-                let Some(manager) = links.upgrade() else {
-                    return;
-                };
-                if !manager.has_active_connection(&event.public_key) {
-                    dials.spawn(dial(manager, event));
-                }
-            }
-        });
+        tasks.spawn(connect_discovered(Arc::downgrade(links), peer_rx));
     }
     Some(multicast)
+}
+
+async fn connect_discovered(
+    links: Weak<Links>,
+    mut peer_rx: mpsc::UnboundedReceiver<PeerDiscoveredEvent>,
+) {
+    let mut pending = HashSet::new();
+    let mut dials = FuturesUnordered::new();
+    loop {
+        let event = tokio::select! {
+            // Retire completions before considering the next advertisement.
+            biased;
+            Some(target) = dials.next(), if !dials.is_empty() => {
+                pending.remove(&target);
+                continue;
+            }
+            event = peer_rx.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+        };
+        let Some(manager) = links.upgrade() else {
+            return;
+        };
+        // Addresses include the IPv6 scope. Different ports and interfaces
+        // can still race to establish the first authenticated connection.
+        let target = (event.public_key, event.addr);
+        if !manager.has_active_connection(&event.public_key) && pending.insert(target) {
+            dials.push(async move {
+                dial(manager, event).await;
+                target
+            });
+        }
+    }
 }
 
 async fn dial(links: Arc<Links>, event: PeerDiscoveredEvent) {
@@ -96,6 +115,60 @@ mod tests {
     use std::time::Duration;
     use tokio::time::timeout;
     use yggdrasil_types::PrivateKey;
+
+    #[tokio::test]
+    async fn repeated_beacons_share_only_the_current_attempt_to_that_address() {
+        use tokio::net::TcpListener;
+        let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (links, _events) = Links::new(PrivateKey::generate());
+        let links = Arc::new(links);
+        links.start().await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(connect_discovered(Arc::downgrade(&links), rx));
+        let event = PeerDiscoveredEvent {
+            public_key: PrivateKey::generate().public_key(),
+            addr: a.local_addr().unwrap(),
+            interface: "test".into(),
+            priority: 1,
+            password: String::new(),
+        };
+        timeout(Duration::from_secs(5), async {
+            tx.send(event.clone()).unwrap();
+            let first = a.accept().await.unwrap();
+            for _ in 0..8 {
+                tx.send(event.clone()).unwrap();
+            }
+            // The same key on another endpoint can still make progress.
+            tx.send(PeerDiscoveredEvent {
+                addr: b.local_addr().unwrap(),
+                ..event.clone()
+            })
+            .unwrap();
+            let _second = b.accept().await.unwrap();
+            assert!(
+                timeout(Duration::from_millis(100), a.accept())
+                    .await
+                    .is_err(),
+                "duplicate dial during TLS setup"
+            );
+
+            // A later beacon must be able to retry the failed handshake.
+            drop(first);
+            loop {
+                tx.send(event.clone()).unwrap();
+                if let Ok(result) = timeout(Duration::from_millis(25), a.accept()).await {
+                    let _retry = result.unwrap();
+                    drop(tx);
+                    task.await.unwrap();
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("discovery should make progress");
+        links.stop();
+    }
 
     #[tokio::test]
     async fn discovery_only_publishes_the_advertised_identity() {
