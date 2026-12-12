@@ -8,6 +8,24 @@ use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature, WireError, siz
 use crate::encoding::*;
 use crate::types::WirePacketType;
 
+// Only consume a field once all its bytes are present. Each enclosing
+// message decides whether trailing bytes are valid.
+fn decode_key(data: &mut &[u8]) -> Result<PublicKey, WireError> {
+    let mut bytes = [0; PUBLIC_KEY_SIZE];
+    if !chop_slice(&mut bytes, data) {
+        return Err(WireError::Decode);
+    }
+    Ok(PublicKey::from(bytes))
+}
+
+fn decode_signature(data: &mut &[u8]) -> Result<Signature, WireError> {
+    let mut bytes = [0; SIGNATURE_SIZE];
+    if !chop_slice(&mut bytes, data) {
+        return Err(WireError::Decode);
+    }
+    Ok(Signature::from(bytes))
+}
+
 /// Router signature request.
 /// Sent to request a signature from a peer for the routing protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,11 +149,7 @@ impl WireDecode for RouterSigRes {
     fn wire_decode(data: &mut &[u8]) -> Result<Self, WireError> {
         let req = RouterSigReq::wire_decode(data)?;
         let port = chop_varint(data).ok_or(WireError::Decode)?;
-        let mut sig_bytes = [0u8; SIGNATURE_SIZE];
-        if !chop_slice(&mut sig_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let psig = Signature::from(sig_bytes);
+        let psig = decode_signature(data)?;
         Ok(Self { req, port, psig })
     }
 }
@@ -178,25 +192,10 @@ impl WireEncode for RouterAnnounce {
 
 impl WireDecode for RouterAnnounce {
     fn wire_decode(data: &mut &[u8]) -> Result<Self, WireError> {
-        let mut key_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut key_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let key = PublicKey::from(key_bytes);
-
-        let mut parent_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut parent_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let parent = PublicKey::from(parent_bytes);
-
+        let key = decode_key(data)?;
+        let parent = decode_key(data)?;
         let sig_res = RouterSigRes::wire_decode(data)?;
-
-        let mut sig_bytes = [0u8; SIGNATURE_SIZE];
-        if !chop_slice(&mut sig_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let sig = Signature::from(sig_bytes);
+        let sig = decode_signature(data)?;
 
         Ok(Self {
             key,
@@ -282,17 +281,8 @@ impl WireDecode for Traffic {
         let path = chop_path(data).ok_or(WireError::Decode)?;
         let from = chop_path(data).ok_or(WireError::Decode)?;
 
-        let mut source_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut source_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let source = PublicKey::from(source_bytes);
-
-        let mut dest_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut dest_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let dest = PublicKey::from(dest_bytes);
+        let source = decode_key(data)?;
+        let dest = decode_key(data)?;
 
         let watermark = chop_varint(data).ok_or(WireError::Decode)?;
 
@@ -344,17 +334,8 @@ impl WireEncode for PathLookup {
 
 impl WireDecode for PathLookup {
     fn wire_decode(data: &mut &[u8]) -> Result<Self, WireError> {
-        let mut source_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut source_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let source = PublicKey::from(source_bytes);
-
-        let mut dest_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut dest_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let dest = PublicKey::from(dest_bytes);
+        let source = decode_key(data)?;
+        let dest = decode_key(data)?;
 
         let from = chop_path(data).ok_or(WireError::Decode)?;
 
@@ -386,13 +367,17 @@ impl PathNotifyInfo {
     /// Get the bytes that should be signed.
     pub fn bytes_for_sig(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        encode_varint(&mut out, self.seq);
-        encode_path(&mut out, &self.path);
+        self.encode_fields(&mut out);
         out
     }
 
+    fn encode_fields(&self, out: &mut Vec<u8>) {
+        encode_varint(out, self.seq);
+        encode_path(out, &self.path);
+    }
+
     /// Sign this info with the given private key.
-    pub fn sign(&mut self, key: &yggdrasil_types::PrivateKey) {
+    pub fn sign(&mut self, key: &PrivateKey) {
         let msg = self.bytes_for_sig();
         self.sig = key.sign(&msg);
     }
@@ -410,8 +395,7 @@ impl WireEncode for PathNotifyInfo {
     }
 
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
-        encode_varint(out, self.seq);
-        encode_path(out, &self.path);
+        self.encode_fields(out);
         out.extend_from_slice(self.sig.as_bytes());
         Ok(())
     }
@@ -422,11 +406,7 @@ impl WireDecode for PathNotifyInfo {
         let seq = chop_varint(data).ok_or(WireError::Decode)?;
         let path = chop_path(data).ok_or(WireError::Decode)?;
 
-        let mut sig_bytes = [0u8; SIGNATURE_SIZE];
-        if !chop_slice(&mut sig_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let sig = Signature::from(sig_bytes);
+        let sig = decode_signature(data)?;
 
         if !data.is_empty() {
             return Err(WireError::Decode);
@@ -477,8 +457,7 @@ impl WireEncode for PathNotify {
         encode_varint(out, self.watermark);
         out.extend_from_slice(self.source.as_bytes());
         out.extend_from_slice(self.dest.as_bytes());
-        self.info.wire_encode(out)?;
-        Ok(())
+        self.info.wire_encode(out)
     }
 }
 
@@ -487,17 +466,8 @@ impl WireDecode for PathNotify {
         let path = chop_path(data).ok_or(WireError::Decode)?;
         let watermark = chop_varint(data).ok_or(WireError::Decode)?;
 
-        let mut source_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut source_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let source = PublicKey::from(source_bytes);
-
-        let mut dest_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut dest_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let dest = PublicKey::from(dest_bytes);
+        let source = decode_key(data)?;
+        let dest = decode_key(data)?;
 
         let info = PathNotifyInfo::wire_decode(data)?;
 
@@ -550,17 +520,8 @@ impl WireDecode for PathBroken {
         let path = chop_path(data).ok_or(WireError::Decode)?;
         let watermark = chop_varint(data).ok_or(WireError::Decode)?;
 
-        let mut source_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut source_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let source = PublicKey::from(source_bytes);
-
-        let mut dest_bytes = [0u8; PUBLIC_KEY_SIZE];
-        if !chop_slice(&mut dest_bytes, data) {
-            return Err(WireError::Decode);
-        }
-        let dest = PublicKey::from(dest_bytes);
+        let source = decode_key(data)?;
+        let dest = decode_key(data)?;
 
         if !data.is_empty() {
             return Err(WireError::Decode);
