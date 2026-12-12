@@ -1,0 +1,52 @@
+# Refactoring ledger
+
+## Starting point
+
+At `43125611` the workspace contains the daemon/library and ten local crates.
+The Go trees under `thirdparty/` are reference implementations. The DLLs in
+`lib/` are platform inputs. Keep both groups unchanged.
+
+| Path | Authority and callers at baseline |
+| --- | --- |
+| Identity | `types` owns key bytes and signatures. `crypto` converts keys and encrypts. `address` derives node addresses and routed subnets. |
+| Startup | Modern CLI, compat and service arguments feed `config` and `Core`. The binary wires admin, links, multicast, TUN and shutdown. |
+| Peer | Config, multicast and admin feed `link::Links`. URI options, transport setup, authenticated adoption, retry state and metrics share one file. The link implements the multicast listener factory. |
+| Data | TUN → IPv6 and MTU handling → session → path lookup/forwarding → link → wire. The reverse path delivers decrypted local payloads to TUN or session proto. Transit traffic stays encrypted. |
+| Control | Link events drive the binary's routing runtime. The routing crate owns tree, peer, path and bloom decisions. The binary tracks channels and ports separately. |
+| Introspection | Admin CLI → client → TCP or Unix JSON lines → server → core/router/links. Remote queries travel through nodeinfo callbacks and encrypted sessions. |
+
+Recent examples include TUN routes (`6e7ba60`), RTT (`2e117f9`) and Go
+compatibility (`4312561`). All edited `main.rs`. RTT and compatibility also
+edited `links.rs`, `routing.rs` and `admin_server.rs`. Cargo metadata shows an
+acyclic package graph. Runtime callbacks and state ownership need separate review.
+
+## Verification
+
+Use Rust 1.100.1 and the checked-in lockfile for comparisons.
+
+- `cargo test --workspace --locked --all-features --no-fail-fast -- --test-threads=1`
+  passed 104 tests on Windows x64 and 105 on Debian x64 under WSL, including a
+  Unix link. No tests were ignored. No live TUN, service or container was required.
+- `cargo clippy --workspace --locked --all-targets --all-features --message-format short`
+  exited successfully with 53 source diagnostics on Windows. Cargo also reported
+  unused manifest entries. `cargo fmt --all -- --check` failed in 17 files.
+- Check a batch with `cargo test --locked -p <package>`, inspect consumers and
+  `git diff --check`, then repeat workspace checks across boundaries.
+  Compare public exports, aliases and serialized fields even when no internal
+  caller exists. Keep tests for both accepted and rejected inputs.
+
+## Queue and decisions
+
+- [x] Inventory dependencies, baseline CLI and public API, pin config CLI outputs.
+- [ ] Keep secrets out of diagnostics and consolidate key export and defaults.
+- [ ] Unify wire/session rules and pending response ownership.
+- [ ] Separate admin transport, dispatch and response contracts.
+- [ ] Isolate link, routing, discovery and TUN changes from daemon orchestration.
+- [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
+
+Preserve the observed double `/64/64` suffix, distinct CLI precedence rules,
+permissive legacy PEM reader and existing peer admission policy. Changing these
+requires a compatibility decision. The Dockerfile and release instructions invoke
+`gen-conf` (the binary accepts `generate-config` and `genconf`). CI names absent
+Steam packages and a missing `yggdrasil-core` container target. Track packaging
+separately from local Rust test results.
