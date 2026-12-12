@@ -225,7 +225,8 @@ impl Router {
         RouterSigReq::new(seq, nonce)
     }
 
-    /// Handle a signature request from a peer.
+    /// Handle a signature request using the legacy local-first field order.
+    /// Live peer replies use [`RouterSigRes::signed`] with the requester first.
     pub fn handle_sig_request(&self, peer_key: &PublicKey, req: &RouterSigReq) -> RouterSigRes {
         let port = self
             .peers
@@ -331,17 +332,7 @@ impl Router {
 
     /// Become the root of the tree.
     pub fn become_root(&mut self) -> bool {
-        let req = self.new_sig_req();
-
-        let mut res = RouterSigRes {
-            req: req.clone(),
-            port: 0,
-            psig: Signature::default(),
-        };
-
-        // Self-sign
-        let msg = res.bytes_for_sig(&self.public_key, &self.public_key);
-        res.psig = self.private_key.sign(&msg);
+        let res = RouterSigRes::signed(self.new_sig_req(), 0, &self.public_key, &self.private_key);
 
         let ann = RouterAnnounce {
             key: self.public_key,

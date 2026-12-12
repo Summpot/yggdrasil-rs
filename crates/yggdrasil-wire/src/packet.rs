@@ -3,7 +3,7 @@
 //! This module defines the packet structures used in the wire protocol,
 //! matching the Go implementation in ironwood/network.
 
-use yggdrasil_types::{PeerPort, PublicKey, Signature, WireError, sizes::*};
+use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature, WireError, sizes::*};
 
 use crate::encoding::*;
 use crate::types::WirePacketType;
@@ -29,9 +29,13 @@ impl RouterSigReq {
         let mut out = Vec::with_capacity(PUBLIC_KEY_SIZE * 2 + 16);
         out.extend_from_slice(node.as_bytes());
         out.extend_from_slice(parent.as_bytes());
-        encode_varint(&mut out, self.seq);
-        encode_varint(&mut out, self.nonce);
+        self.encode_fields(&mut out);
         out
+    }
+
+    fn encode_fields(&self, out: &mut Vec<u8>) {
+        encode_varint(out, self.seq);
+        encode_varint(out, self.nonce);
     }
 }
 
@@ -41,8 +45,7 @@ impl WireEncode for RouterSigReq {
     }
 
     fn wire_encode(&self, out: &mut Vec<u8>) -> Result<(), WireError> {
-        encode_varint(out, self.seq);
-        encode_varint(out, self.nonce);
+        self.encode_fields(out);
         Ok(())
     }
 }
@@ -68,14 +71,39 @@ pub struct RouterSigRes {
 }
 
 impl RouterSigRes {
+    /// Sign for the requesting node with the parent key, in wire order.
+    pub fn signed(
+        req: RouterSigReq,
+        port: PeerPort,
+        node: &PublicKey,
+        parent: &PrivateKey,
+    ) -> Self {
+        let mut response = Self {
+            req,
+            port,
+            psig: Signature::default(),
+        };
+        response.psig = parent.sign(&response.bytes_for_sig(node, &parent.public_key()));
+        response
+    }
+
     /// Check if this response is valid for the given node and parent.
     pub fn check(&self, node: &PublicKey, parent: &PublicKey) -> bool {
-        // Port 0 is only valid on a root self-announce.
+        self.check_signatures(node, parent, None)
+    }
+
+    fn check_signatures(
+        &self,
+        node: &PublicKey,
+        parent: &PublicKey,
+        node_sig: Option<&Signature>,
+    ) -> bool {
+        // Only a self-rooted node can use the reserved port.
         if self.port == 0 && node != parent {
             return false;
         }
         let msg = self.bytes_for_sig(node, parent);
-        parent.verify(&msg, &self.psig)
+        node_sig.is_none_or(|sig| node.verify(&msg, sig)) && parent.verify(&msg, &self.psig)
     }
 
     /// Get the bytes that should be signed (includes port).
@@ -129,15 +157,8 @@ pub struct RouterAnnounce {
 impl RouterAnnounce {
     /// Check if this announcement is valid.
     pub fn check(&self) -> bool {
-        // Port 0 is only valid for self-rooted nodes
-        if self.sig_res.port == 0 && self.key != self.parent {
-            return false;
-        }
-
-        let msg = self.sig_res.bytes_for_sig(&self.key, &self.parent);
-
-        // Verify both signatures
-        self.key.verify(&msg, &self.sig) && self.parent.verify(&msg, &self.sig_res.psig)
+        self.sig_res
+            .check_signatures(&self.key, &self.parent, Some(&self.sig))
     }
 }
 

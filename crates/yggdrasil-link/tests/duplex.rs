@@ -77,3 +77,35 @@ async fn outbound_during_a_partial_body() {
 async fn keepalive_during_a_partial_body() {
     split_at(20, true).await;
 }
+
+#[tokio::test]
+async fn reply_signs_the_remote_requester_then_our_key_and_assigned_port() {
+    use yggdrasil_wire::{RouterSigReq, RouterSigRes, WireDecode, WireEncode};
+    let (local, mut remote) = duplex(512);
+    let (_tx, rx, events, mut received) = create_peer_channels();
+    let requester = PrivateKey::generate().public_key();
+    let local_key = PrivateKey::generate();
+    let parent = local_key.public_key();
+    let peer = PeerHandler::new(local, local_key, requester, 77, rx, events);
+    let req = RouterSigReq::new(9, 5);
+    let mut request = vec![];
+    req.wire_encode(&mut request).unwrap();
+    write_frame_with_payload(&mut remote, WirePacketType::ProtoSigReq, &request)
+        .await
+        .unwrap();
+    remote.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), peer.run())
+        .await
+        .unwrap()
+        .unwrap();
+    let frame = read_frame(&mut remote).await.unwrap();
+    assert_eq!(frame.packet_type, WirePacketType::ProtoSigRes);
+    let response = RouterSigRes::wire_decode(&mut frame.payload.as_slice()).unwrap();
+    assert_eq!(response.req, req);
+    assert_eq!(response.port, 77);
+    assert!(response.check(&requester, &parent));
+    assert!(!response.check(&parent, &requester));
+    assert!(
+        matches!(received.try_recv().unwrap(),PeerEvent::SigRequest{from, req:r} if from==requester && r==req)
+    );
+}

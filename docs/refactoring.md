@@ -50,7 +50,15 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
 - [x] Keep direct SalsaBox and precomputed NaCl paths distinct. Both work
   together for generated keypairs. The existing raw-byte vector yields
   different ciphertext, now pinned for each path.
-- [ ] Consolidate platform defaults and discovery configuration.
+- [x] Share generated platform defaults while preserving missing-field
+  defaults for existing files. Retire listeners before rebinding. Tie
+  discovery status and refresh to task lifetime. Tests cover simulated
+  address changes, failed starts and rapid restarts with no matching NIC.
+- [x] Keep one partial frame alive across outgoing writes and keepalives.
+  Both fragment tests failed before the fix and pass on Windows and Linux.
+- [x] Share live signature replies and the reserved-port rule in wire.
+  The unused public Router method signs local key first. The live handler
+  signs requester first. Preserve both pending an external API decision.
 - [x] Give the wire crate ownership of varints, packet tags and peering
   digests. Pin existing signed and encrypted bytes, truncation and tamper
   handling. Keep the public session enum and link version imports.

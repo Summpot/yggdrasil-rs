@@ -29,8 +29,6 @@ pub struct PeerHandler<S> {
     stream: S,
     /// Our private key.
     private_key: PrivateKey,
-    /// Our public key.
-    public_key: PublicKey,
     /// Remote peer's public key.
     remote_key: PublicKey,
     /// Assigned peer port for this connection.
@@ -114,11 +112,9 @@ where
         outgoing_rx: mpsc::Receiver<OutgoingPacket>,
         event_tx: mpsc::UnboundedSender<PeerEvent>,
     ) -> Self {
-        let public_key = private_key.public_key();
         Self {
             stream,
             private_key,
-            public_key,
             remote_key,
             peer_port,
             outgoing_rx,
@@ -144,7 +140,6 @@ where
         let event_tx = self.event_tx;
         let mut outgoing_rx = self.outgoing_rx;
         let private_key = self.private_key;
-        let public_key = self.public_key;
         let peer_port = self.peer_port;
 
         // Timestamp for RTT calculation
@@ -201,7 +196,6 @@ where
                 &packet,
                 &remote_key,
                 &private_key,
-                &public_key,
                 peer_port,
                 &event_tx,
                 &mut writer,
@@ -228,7 +222,6 @@ async fn handle_packet<W: AsyncWrite + Unpin>(
     packet: &FramedPacket,
     remote_key: &PublicKey,
     private_key: &PrivateKey,
-    public_key: &PublicKey,
     peer_port: PeerPort,
     event_tx: &mpsc::UnboundedSender<PeerEvent>,
     writer: &mut W,
@@ -256,16 +249,7 @@ async fn handle_packet<W: AsyncWrite + Unpin>(
                 "Received signature request"
             );
 
-            // Create a signature response
-            let mut res = RouterSigRes {
-                req: req.clone(),
-                port: peer_port,
-                psig: yggdrasil_types::Signature::default(),
-            };
-
-            // Sign the response
-            let msg = res.bytes_for_sig(remote_key, public_key);
-            res.psig = private_key.sign(&msg);
+            let res = RouterSigRes::signed(req.clone(), peer_port, remote_key, private_key);
 
             // Encode and send the response
             let mut payload = Vec::new();
