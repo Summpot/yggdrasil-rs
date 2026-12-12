@@ -131,7 +131,7 @@ impl<'a> Options<'a> {
                     .with(tracing_subscriber::EnvFilter::new(&filter))
                     .try_init();
                 let rt = tokio::runtime::Runtime::new().context("Failed to create runtime")?;
-                rt.block_on(crate::run_daemon(config)).context("Error")?;
+                rt.block_on(crate::daemon::run(config)).context("Error")?;
             }
             Action::Version | Action::Generate => unreachable!("handled before config input"),
         }
