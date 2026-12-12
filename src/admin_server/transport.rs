@@ -1,6 +1,11 @@
 //! Admin endpoints share one JSON lines protocol and read budget.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    sync::{Arc, Weak},
+    time::Duration,
+};
+use tokio::{sync::oneshot, task::JoinSet};
 
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -15,59 +20,59 @@ use crate::admin::Endpoint;
 const ADMIN_MAX_REQUEST_BYTES: usize = 1024 * 1024;
 const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+// Keep asynchronous bind and shutdown serialized. State is published only
+// after a successful bind and remains readable by the synchronous status API.
+#[derive(Default)]
+pub(super) struct Lifecycle {
+    change: tokio::sync::Mutex<()>,
+    active: parking_lot::Mutex<Option<Active>>,
+}
+
+enum Active {
+    Disabled,
+    Listening {
+        shutdown: oneshot::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    },
+}
+
 impl AdminServer {
     /// Start the admin server.
     pub async fn start(self: &Arc<Self>) -> Result<(), AdminServerError> {
-        {
-            let mut running = self.running.write();
-            if *running {
-                return Err(AdminServerError::AlreadyStarted);
-            }
-            *running = true;
+        let _change = self.lifecycle.change.lock().await;
+        if self.is_running() {
+            return Err(AdminServerError::AlreadyStarted);
         }
 
-        if self.listen_addr.is_empty() || self.listen_addr == "none" {
+        let active = if self.listen_addr.is_empty() || self.listen_addr == "none" {
             tracing::debug!("Admin socket disabled");
-            return Ok(());
-        }
-
-        let listener = Listener::bind(&self.listen_addr).await?;
-        let mut shutdown = self.shutdown_tx.subscribe();
-        let server = Arc::clone(self);
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    result = listener.accept(&server) => {
-                        if let Err(e) = result {
-                            tracing::warn!(error = %e, "Failed to accept admin connection");
-                        }
-                    }
-                    _ = shutdown.recv() => {
-                        tracing::debug!("Admin server shutting down");
-                        break;
-                    }
-                }
-            }
-        });
+            Active::Disabled
+        } else {
+            let listener = Listener::bind(&self.listen_addr).await?;
+            let (shutdown, stop) = oneshot::channel();
+            let task = tokio::spawn(listener.serve(Arc::downgrade(self), stop));
+            Active::Listening { shutdown, task }
+        };
+        *self.lifecycle.active.lock() = Some(active);
         Ok(())
     }
 
-    /// Stop the admin server.
+    /// Stop accepting requests and close this listener's keepalive sessions.
     pub async fn stop(&self) -> Result<(), AdminServerError> {
-        let mut running = self.running.write();
-        if !*running {
-            return Ok(());
+        let _change = self.lifecycle.change.lock().await;
+        let active = self.lifecycle.active.lock().take();
+        if let Some(Active::Listening { shutdown, task }) = active {
+            let _ = shutdown.send(());
+            if let Err(error) = task.await {
+                tracing::warn!(%error, "Admin listener stopped unexpectedly");
+            }
         }
-        *running = false;
-
-        let _ = self.shutdown_tx.send(());
-        tracing::info!("Admin server stopped");
         Ok(())
     }
 
-    /// Check if running.
+    /// Check if running. Explicitly disabled endpoints still have a lifecycle.
     pub fn is_running(&self) -> bool {
-        *self.running.read()
+        self.lifecycle.active.lock().is_some()
     }
 }
 
@@ -98,38 +103,56 @@ impl Listener {
         }
     }
 
-    async fn accept(&self, server: &Arc<AdminServer>) -> io::Result<()> {
+    async fn serve(self, server: Weak<AdminServer>, mut stop: oneshot::Receiver<()>) {
+        let mut clients = JoinSet::new();
+        loop {
+            tokio::select! {
+                biased;
+                // The sender is also dropped with the last server owner.
+                _ = &mut stop => break,
+                result = self.accept(&server, &mut clients) => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "Failed to accept admin connection");
+                    }
+                }
+            }
+            while clients.try_join_next().is_some() {}
+        }
+        drop(self);
+        clients.shutdown().await;
+    }
+
+    async fn accept(
+        &self,
+        server: &Weak<AdminServer>,
+        clients: &mut JoinSet<()>,
+    ) -> io::Result<()> {
         match self {
             Self::Tcp(listener) => {
                 let (stream, addr) = listener.accept().await?;
                 tracing::debug!(peer = %addr, "Admin connection accepted");
-                spawn_connection(stream, server.clone());
+                clients.spawn(serve_connection(stream, server.clone()));
             }
             #[cfg(unix)]
             Self::Unix(listener) => {
                 let (stream, _) = listener.accept().await?;
                 tracing::debug!("Admin connection accepted");
-                spawn_connection(stream, server.clone());
+                clients.spawn(serve_connection(stream, server.clone()));
             }
         }
         Ok(())
     }
 }
 
-fn spawn_connection(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    server: Arc<AdminServer>,
-) {
-    tokio::spawn(async move {
-        if let Err(e) = handle_connection(stream, server).await {
-            tracing::debug!(error = %e, "Admin connection error");
-        }
-    });
+async fn serve_connection(stream: impl AsyncRead + AsyncWrite + Unpin, server: Weak<AdminServer>) {
+    if let Err(e) = handle_connection(stream, server).await {
+        tracing::debug!(error = %e, "Admin connection error");
+    }
 }
 
 async fn handle_connection(
     stream: impl AsyncRead + AsyncWrite + Unpin,
-    server: Arc<AdminServer>,
+    server: Weak<AdminServer>,
 ) -> Result<(), AdminServerError> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -139,7 +162,10 @@ async fn handle_connection(
             break;
         }
         let (response, keepalive) = match serde_json::from_str::<AdminRequest>(&line) {
-            Ok(request) => (server.handle_request(&request).await, request.keepalive),
+            Ok(request) => {
+                let Some(owner) = server.upgrade() else { break };
+                (owner.handle_request(&request).await, request.keepalive)
+            }
             // Malformed lines have no keepalive flag. Allow the caller to retry.
             Err(e) => (
                 AdminResponse::new(

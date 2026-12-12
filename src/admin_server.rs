@@ -6,7 +6,6 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::broadcast;
 use yggdrasil_link::Links;
 
 use crate::Core;
@@ -128,14 +127,12 @@ pub struct AdminServer {
     listen_addr: String,
     handlers: RwLock<HashMap<String, Arc<Handler>>>,
     context: RwLock<AdminContext>,
-    shutdown_tx: broadcast::Sender<()>,
-    running: RwLock<bool>,
+    lifecycle: transport::Lifecycle,
 }
 
 impl AdminServer {
     /// Create a new admin server.
     pub fn new(listen_addr: &str, core: Arc<Core>) -> Self {
-        let (shutdown_tx, _) = broadcast::channel(1);
         Self {
             listen_addr: listen_addr.to_string(),
             handlers: RwLock::new(HashMap::new()),
@@ -148,8 +145,7 @@ impl AdminServer {
                 router: None,
                 multicast_interfaces: RwLock::new(Vec::new()),
             }),
-            shutdown_tx,
-            running: RwLock::new(false),
+            lifecycle: transport::Lifecycle::default(),
         }
     }
 
