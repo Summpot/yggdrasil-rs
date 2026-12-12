@@ -14,13 +14,13 @@ use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, info, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
+mod incoming;
 mod server;
 mod uri;
 pub use server::LinksListenerFactory;
@@ -31,11 +31,11 @@ use crate::LinkError;
 use crate::handshake::perform_handshake;
 use crate::link::endpoint_for_log;
 use crate::peer_handler::{OutgoingPacket, PeerEvent, PeerHandler, create_peer_channels};
-use crate::quic::{create_client_endpoint, create_server_endpoint};
+use crate::quic::create_client_endpoint;
 use crate::socks::{parse_socks_url, socks5_dial};
 use crate::stream::QuicBiStream;
 use crate::tls::create_insecure_client_config;
-use crate::websocket::{accept_ygg_websocket_or_health, connect_ygg_websocket};
+use crate::websocket::connect_ygg_websocket;
 
 /// Link connection type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +203,7 @@ pub struct Links {
     /// Allowed public keys (empty = allow all).
     allowed_keys: RwLock<HashMap<[u8; 32], ()>>,
     /// Next peer port to allocate (shared across accept handlers).
-    next_peer_port: Arc<AtomicU64>,
+    next_peer_port: AtomicU64,
 }
 
 impl Links {
@@ -219,7 +219,7 @@ impl Links {
             links: RwLock::new(HashMap::new()),
             event_tx,
             allowed_keys: RwLock::new(HashMap::new()),
-            next_peer_port: Arc::new(AtomicU64::new(1)), // Port 0 is reserved
+            next_peer_port: AtomicU64::new(1), // Port 0 is reserved
         };
 
         (links, event_rx)
@@ -228,11 +228,6 @@ impl Links {
     /// Allocate a new peer port.
     fn allocate_peer_port(&self) -> yggdrasil_types::PeerPort {
         self.next_peer_port.fetch_add(1, Ordering::SeqCst)
-    }
-
-    /// Get a reference to the peer port allocator (for spawned tasks).
-    fn peer_port_allocator(&self) -> Arc<AtomicU64> {
-        self.next_peer_port.clone()
     }
 
     /// Check whether we already have a live connection to the given public key.
@@ -302,406 +297,6 @@ impl Links {
             return true;
         }
         allowed.contains_key(key.as_bytes())
-    }
-
-    /// Start a TLS listener on the given address.
-    /// Returns the actual port that was bound.
-    pub async fn listen(
-        self: &Arc<Self>,
-        addr: SocketAddr,
-        sintf: &str,
-        password: &[u8],
-    ) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
-        let acceptor = identity.acceptor.clone();
-        let listener = TcpListener::bind(addr).await?;
-        let local_addr = listener.local_addr()?;
-        let actual_port = local_addr.port();
-
-        info!(addr = %local_addr, "TLS listener started");
-
-        let private_key = self.private_key.clone();
-        let public_key = self.public_key.clone();
-        let event_tx = self.event_tx.clone();
-        let password = password.to_vec();
-        let allowed_keys = self.allowed_keys.read().clone();
-        let peer_port_allocator = self.peer_port_allocator();
-        let links = Arc::clone(self);
-
-        let accept = async move {
-            Self::accept_loop(
-                links,
-                listener,
-                acceptor,
-                private_key,
-                public_key,
-                event_tx,
-                password,
-                allowed_keys,
-                peer_port_allocator,
-            )
-            .await;
-        };
-        self.register_listener(
-            &identity,
-            Some(local_addr),
-            &[
-                sintf,
-                &format!("tls://{local_addr}"),
-                &local_addr.to_string(),
-            ],
-            accept,
-        )?;
-
-        Ok(actual_port)
-    }
-
-    /// Start a listener from a Listen URI such as `tls://[::]:0?password=secret`.
-    /// Password and priority are validated before the socket is opened.
-    pub async fn listen_uri(self: &Arc<Self>, uri: &str) -> Result<u16, LinkError> {
-        let endpoint = PeerUri::parse(uri)?;
-        let protocol = endpoint.scheme()?.to_ascii_lowercase();
-        let options = &endpoint.options;
-        let port = match protocol.as_str() {
-            "tls" => {
-                let socket = endpoint.resolve()?;
-                self.listen(socket, uri, &options.password).await?
-            }
-            "tcp" => {
-                let socket = endpoint.resolve()?;
-                self.listen_tcp(uri, socket, options).await?
-            }
-            "quic" => {
-                let socket = endpoint.resolve()?;
-                self.listen_quic(uri, socket, options).await?
-            }
-            "ws" => {
-                let socket = endpoint.resolve()?;
-                self.listen_ws(uri, socket, false, options).await?
-            }
-            "wss" => {
-                let socket = endpoint.resolve()?;
-                self.listen_ws(uri, socket, true, options).await?
-            }
-            #[cfg(unix)]
-            "unix" => self.listen_unix(&endpoint).await?,
-            "socks" | "sockstls" => {
-                return Err(LinkError::Protocol(
-                    "SOCKS listener not supported".to_string(),
-                ));
-            }
-            other => {
-                return Err(LinkError::Protocol(format!(
-                    "unsupported protocol: {other}"
-                )));
-            }
-        };
-        Ok(port)
-    }
-
-    async fn listen_tcp(
-        self: &Arc<Self>,
-        uri: &str,
-        addr: SocketAddr,
-        options: &LinkUriOptions,
-    ) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
-        let listener = TcpListener::bind(addr).await?;
-        let local_addr = listener.local_addr()?;
-        info!(addr = %local_addr, "TCP listener started");
-
-        let links = Arc::clone(self);
-        let password = options.password.clone();
-        let priority = options.priority;
-        let accept = async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, remote_addr)) => {
-                        let links = Arc::clone(&links);
-                        let password = password.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = links
-                                .adopt_tcp_stream(
-                                    stream,
-                                    remote_addr,
-                                    "tcp",
-                                    LinkType::Incoming,
-                                    priority,
-                                    &password,
-                                    false,
-                                )
-                                .await
-                            {
-                                debug!(addr = %remote_addr, error = %e, "Incoming TCP connection failed");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "TCP accept error");
-                        break;
-                    }
-                }
-            }
-        };
-        self.register_listener(
-            &identity,
-            Some(local_addr),
-            &[uri, &format!("tcp://{local_addr}"), &local_addr.to_string()],
-            accept,
-        )?;
-        Ok(local_addr.port())
-    }
-
-    async fn listen_ws(
-        self: &Arc<Self>,
-        uri: &str,
-        addr: SocketAddr,
-        secure: bool,
-        options: &LinkUriOptions,
-    ) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
-        let listener = TcpListener::bind(addr).await?;
-        let local_addr = listener.local_addr()?;
-        let protocol = if secure { "wss" } else { "ws" };
-        info!(addr = %local_addr, protocol, "WebSocket listener started");
-
-        let links = Arc::clone(self);
-        let password = options.password.clone();
-        let priority = options.priority;
-        let acceptor = if secure {
-            Some(identity.acceptor.clone())
-        } else {
-            None
-        };
-        let accept = async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, remote_addr)) => {
-                        let links = Arc::clone(&links);
-                        let password = password.clone();
-                        let acceptor = acceptor.clone();
-                        tokio::spawn(async move {
-                            let result = async {
-                                let local_addr = stream.local_addr()?;
-                                if let Some(acceptor) = acceptor {
-                                    let tls = acceptor
-                                        .accept(stream)
-                                        .await
-                                        .map_err(|e| LinkError::Tls(e.to_string()))?;
-                                    match accept_ygg_websocket_or_health(tls).await? {
-                                        Some(ws) => links
-                                            .adopt_stream(
-                                                ws,
-                                                format!("{protocol}://{remote_addr}"),
-                                                protocol,
-                                                remote_addr,
-                                                local_addr,
-                                                "",
-                                                LinkType::Incoming,
-                                                priority,
-                                                &password,
-                                                false,
-                                            )
-                                            .await
-                                            .map(|_| ()),
-                                        None => Ok(()),
-                                    }
-                                } else {
-                                    match accept_ygg_websocket_or_health(stream).await? {
-                                        Some(ws) => links
-                                            .adopt_stream(
-                                                ws,
-                                                format!("{protocol}://{remote_addr}"),
-                                                protocol,
-                                                remote_addr,
-                                                local_addr,
-                                                "",
-                                                LinkType::Incoming,
-                                                priority,
-                                                &password,
-                                                false,
-                                            )
-                                            .await
-                                            .map(|_| ()),
-                                        None => Ok(()),
-                                    }
-                                }
-                            }
-                            .await;
-                            if let Err(e) = result {
-                                debug!(addr = %remote_addr, error = %e, "Incoming WebSocket connection failed");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "WebSocket accept error");
-                        break;
-                    }
-                }
-            }
-        };
-        self.register_listener(
-            &identity,
-            Some(local_addr),
-            &[
-                uri,
-                &format!("{protocol}://{local_addr}"),
-                &local_addr.to_string(),
-            ],
-            accept,
-        )?;
-        Ok(local_addr.port())
-    }
-
-    async fn listen_quic(
-        self: &Arc<Self>,
-        uri: &str,
-        addr: SocketAddr,
-        options: &LinkUriOptions,
-    ) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
-        let endpoint =
-            create_server_endpoint(addr, identity.cert.clone(), identity.key.clone_key())?;
-        let local_addr = endpoint.local_addr()?;
-        info!(addr = %local_addr, "QUIC listener started");
-
-        let links = Arc::clone(self);
-        let password = options.password.clone();
-        let priority = options.priority;
-        let accept = async move {
-            while let Some(incoming) = endpoint.accept().await {
-                let links = Arc::clone(&links);
-                let password = password.clone();
-                let local_addr = local_addr;
-                tokio::spawn(async move {
-                    let result = async {
-                        let conn = incoming
-                            .await
-                            .map_err(|e| LinkError::Protocol(format!("QUIC accept failed: {e}")))?;
-                        let remote_addr = conn.remote_address();
-                        let (send, recv) =
-                            tokio::time::timeout(Duration::from_secs(5), conn.accept_bi())
-                                .await
-                                .map_err(|_| LinkError::Timeout)?
-                                .map_err(|e| {
-                                    LinkError::Protocol(format!(
-                                        "failed to accept QUIC stream: {e}"
-                                    ))
-                                })?;
-                        let stream = QuicBiStream::new(send, recv, conn, None);
-                        links
-                            .adopt_stream(
-                                stream,
-                                format!("quic://{remote_addr}"),
-                                "quic",
-                                remote_addr,
-                                local_addr,
-                                "",
-                                LinkType::Incoming,
-                                priority,
-                                &password,
-                                false,
-                            )
-                            .await
-                            .map(|_| ())
-                    }
-                    .await;
-                    if let Err(e) = result {
-                        debug!(error = %e, "Incoming QUIC connection failed");
-                    }
-                });
-            }
-        };
-        self.register_listener(
-            &identity,
-            Some(local_addr),
-            &[
-                uri,
-                &format!("quic://{local_addr}"),
-                &local_addr.to_string(),
-            ],
-            accept,
-        )?;
-        Ok(local_addr.port())
-    }
-
-    #[cfg(unix)]
-    async fn listen_unix(self: &Arc<Self>, endpoint: &PeerUri) -> Result<u16, LinkError> {
-        let identity = self.identity()?;
-        let uri = &endpoint.raw;
-        let options = &endpoint.options;
-        let path = endpoint.unix_path()?;
-        let listener = crate::unix::bind_listener(std::path::Path::new(path))?;
-        info!(path = %path, "Unix listener started");
-
-        let links = Arc::clone(self);
-        let password = options.password.clone();
-        let priority = options.priority;
-        let uri_owned = uri.to_string();
-        let accept = async move {
-            loop {
-                match listener.accept().await {
-                    Ok((stream, _addr)) => {
-                        let links = Arc::clone(&links);
-                        let password = password.clone();
-                        let uri_owned = uri_owned.clone();
-                        tokio::spawn(async move {
-                            let placeholder = unix_placeholder_addr();
-                            if let Err(e) = links
-                                .adopt_stream(
-                                    stream,
-                                    uri_owned,
-                                    "unix",
-                                    placeholder,
-                                    placeholder,
-                                    "",
-                                    LinkType::Incoming,
-                                    priority,
-                                    &password,
-                                    false,
-                                )
-                                .await
-                            {
-                                debug!(error = %e, "Incoming Unix connection failed");
-                            }
-                        });
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "Unix accept error");
-                        break;
-                    }
-                }
-            }
-        };
-        self.register_listener(&identity, None, &[uri, path], accept)?;
-        Ok(0)
-    }
-
-    async fn adopt_tcp_stream(
-        &self,
-        stream: TcpStream,
-        remote_addr: SocketAddr,
-        protocol: &str,
-        link_type: LinkType,
-        priority: u8,
-        password: &[u8],
-        outbound: bool,
-    ) -> Result<PublicKey, LinkError> {
-        let local_addr = stream.local_addr()?;
-        let uri = format!("{protocol}://{remote_addr}");
-        self.adopt_stream(
-            stream,
-            uri,
-            protocol,
-            remote_addr,
-            local_addr,
-            "",
-            link_type,
-            priority,
-            password,
-            outbound,
-        )
-        .await
     }
 
     /// Run the Yggdrasil handshake on a connected byte stream and track the peer.
@@ -920,97 +515,6 @@ impl Links {
                 }
             }
         });
-    }
-
-    /// Accept incoming connections.
-    async fn accept_loop(
-        links: Arc<Links>,
-        listener: TcpListener,
-        acceptor: TlsAcceptor,
-        private_key: PrivateKey,
-        _public_key: PublicKey,
-        event_tx: mpsc::UnboundedSender<PeerConnectedEvent>,
-        password: Vec<u8>,
-        allowed_keys: HashMap<[u8; 32], ()>,
-        peer_port_allocator: Arc<AtomicU64>,
-    ) {
-        loop {
-            match listener.accept().await {
-                Ok((stream, remote_addr)) => {
-                    let acceptor = acceptor.clone();
-                    let private_key = private_key.clone();
-                    let event_tx = event_tx.clone();
-                    let password = password.clone();
-                    let allowed_keys = allowed_keys.clone();
-                    let peer_port_allocator = peer_port_allocator.clone();
-
-                    let links = Arc::clone(&links);
-                    tokio::spawn(async move {
-                        trace!(addr = %remote_addr, "Accepting incoming TLS connection");
-                        if let Err(e) = Self::handle_incoming(
-                            links,
-                            stream,
-                            acceptor,
-                            private_key,
-                            event_tx,
-                            password,
-                            allowed_keys,
-                            peer_port_allocator,
-                        )
-                        .await
-                        {
-                            debug!(addr = %remote_addr, error = %e, "Incoming connection failed");
-                        }
-                    });
-                }
-                Err(e) => {
-                    warn!(error = %e, "Accept error");
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Handle an incoming TLS connection.
-    async fn handle_incoming(
-        links: Arc<Links>,
-        stream: TcpStream,
-        acceptor: TlsAcceptor,
-        _private_key: PrivateKey,
-        _event_tx: mpsc::UnboundedSender<PeerConnectedEvent>,
-        password: Vec<u8>,
-        _allowed_keys: HashMap<[u8; 32], ()>,
-        _peer_port_allocator: Arc<AtomicU64>,
-    ) -> Result<(), LinkError> {
-        let remote_addr = stream.peer_addr()?;
-        let local_addr = stream.local_addr()?;
-
-        trace!(
-            remote_addr = %remote_addr,
-            local_addr = %local_addr,
-            "Starting TLS handshake for incoming connection"
-        );
-
-        let tls_stream = acceptor.accept(stream).await.map_err(|e| {
-            trace!(error = %e, "TLS accept failed");
-            LinkError::Tls(e.to_string())
-        })?;
-
-        links
-            .adopt_stream(
-                tls_stream,
-                format!("tls://{remote_addr}"),
-                "tls",
-                remote_addr,
-                local_addr,
-                "",
-                LinkType::Incoming,
-                0,
-                &password,
-                false,
-            )
-            .await
-            .map(|_| ())
     }
 
     /// Connect to a peer at the given address.
@@ -1603,6 +1107,7 @@ fn unix_placeholder_addr() -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[tokio::test]
     async fn test_links_creation() {

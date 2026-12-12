@@ -13,6 +13,16 @@ use yggdrasil_types::PublicKey;
 use crate::framed::frame_len;
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
+/// Bound the time to open a stream on both the adapter and manager paths.
+pub(crate) async fn accept_stream(
+    connection: &Connection,
+) -> Result<(SendStream, RecvStream), LinkError> {
+    tokio::time::timeout(std::time::Duration::from_secs(5), connection.accept_bi())
+        .await
+        .map_err(|_| LinkError::Timeout)?
+        .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {e}")))
+}
+
 /// A QUIC link.
 pub struct QuicLink {
     info: LinkInfo,
@@ -72,13 +82,7 @@ impl QuicLink {
             .map(|ip| SocketAddr::new(ip, 0))
             .unwrap_or_else(|| SocketAddr::new([0, 0, 0, 0].into(), 0));
 
-        // Accept an incoming bidirectional stream. Close connections that do
-        // not open a stream within 5 seconds so the listener is not blocked.
-        let (send_stream, recv_stream) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), connection.accept_bi())
-                .await
-                .map_err(|_| LinkError::Timeout)?
-                .map_err(|e| LinkError::Protocol(format!("failed to accept QUIC stream: {}", e)))?;
+        let (send_stream, recv_stream) = accept_stream(&connection).await?;
 
         Ok(Self {
             info: LinkInfo {

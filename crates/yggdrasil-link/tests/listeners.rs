@@ -79,3 +79,70 @@ async fn multicast_stop_releases_the_socket_before_rebinding() {
     factory.stop_listener("lo").await;
     links.stop();
 }
+
+#[tokio::test]
+async fn idle_listeners_do_not_keep_the_manager_alive() {
+    let links = manager();
+    links.start().await.unwrap();
+    for scheme in ["tcp", "tls", "ws", "wss", "quic"] {
+        links
+            .listen_uri(&format!("{scheme}://127.0.0.1:0"))
+            .await
+            .unwrap();
+    }
+    let weak = Arc::downgrade(&links);
+    drop(links);
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn stopping_a_listener_cancels_its_incomplete_handshakes() {
+    use tokio::io::AsyncReadExt;
+    let links = manager();
+    links.start().await.unwrap();
+    let uri = "tcp://127.0.0.1:0";
+    let port = links.listen_uri(uri).await.unwrap();
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_u8())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(links.stop_listener(uri));
+    let closed =
+        tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut Vec::new())).await;
+    assert!(closed.is_ok(), "handshake still owns the socket");
+    links.stop();
+}
+
+#[tokio::test]
+async fn listener_priority_preserves_transport_specific_defaults() {
+    use yggdrasil_link::LinkType;
+    for (scheme, expected) in [("tcp", 7), ("tls", 3), ("ws", 7), ("wss", 7), ("quic", 7)] {
+        let (a, mut incoming) = Links::new(PrivateKey::generate());
+        let a = Arc::new(a);
+        let (b, _outgoing) = Links::new(PrivateKey::generate());
+        a.start().await.unwrap();
+        b.start().await.unwrap();
+        let uri = format!("{scheme}://127.0.0.1:0?priority=7&password=abc");
+        let port = a.listen_uri(&uri).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            b.connect_uri(
+                &format!("{scheme}://127.0.0.1:{port}"),
+                "",
+                LinkType::Ephemeral,
+                3,
+                b"abc",
+            )
+            .await
+            .unwrap();
+            let accepted = incoming.recv().await.unwrap();
+            assert_eq!(accepted.priority, expected, "{scheme}");
+            assert!(a.stop_listener(&uri));
+            assert!(a.has_active_connection(b.public_key()));
+        })
+        .await
+        .unwrap();
+        b.stop();
+        a.stop();
+    }
+}
