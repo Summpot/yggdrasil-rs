@@ -2,8 +2,10 @@
 //! names and tasks belong to that generation and retire together.
 use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
+use futures::Stream;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -39,9 +41,63 @@ impl ListenerName {
     }
 }
 
+/// A stream socket belongs to both the registration and the accept loop.
+/// Dropping either owner closes it, even if the other runtime is parked.
+/// The lock protects a single non-blocking poll, never an await or handshake.
+struct Socket<L>(Arc<parking_lot::Mutex<Option<L>>>);
+
+impl<L> Drop for Socket<L> {
+    fn drop(&mut self) {
+        self.0.lock().take();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Binding {
+    addr: Option<SocketAddr>,
+    _socket: Option<Box<dyn Send + Sync>>,
+}
+
+impl Binding {
+    pub(super) fn stream<L, T>(
+        addr: Option<SocketAddr>,
+        listener: L,
+        poll_accept: impl Fn(&L, &mut Context<'_>) -> Poll<std::io::Result<T>>,
+    ) -> (Self, impl Stream<Item = std::io::Result<T>>)
+    where
+        L: Send + 'static,
+    {
+        let shared = Arc::new(parking_lot::Mutex::new(Some(listener)));
+        let socket = Socket(Arc::clone(&shared));
+        let incoming = futures::stream::poll_fn(move |cx| {
+            let guard = socket.0.lock();
+            match guard.as_ref() {
+                Some(listener) => poll_accept(listener, cx).map(Some),
+                None => Poll::Ready(None),
+            }
+        });
+        (
+            Self {
+                addr,
+                _socket: Some(Box::new(Socket(shared))),
+            },
+            incoming,
+        )
+    }
+
+    // QUIC shares the UDP endpoint with established connections. Retiring
+    // its accept loop must not shut down those connections.
+    pub(super) fn quic(addr: SocketAddr) -> Self {
+        Self {
+            addr: Some(addr),
+            _socket: None,
+        }
+    }
+}
+
 struct Listener {
     name: ListenerName,
-    addr: Option<SocketAddr>,
+    binding: Binding,
     aliases: Vec<String>,
     task: JoinHandle<()>,
 }
@@ -62,11 +118,9 @@ impl Server {
     }
 }
 
-impl Drop for Server {
+impl Drop for Listener {
     fn drop(&mut self) {
-        for listener in &self.listeners {
-            listener.task.abort();
-        }
+        self.task.abort();
     }
 }
 
@@ -118,7 +172,7 @@ impl Links {
     pub(super) fn register_listener<F>(
         &self,
         admission: Admission<'static>,
-        addr: Option<SocketAddr>,
+        binding: Binding,
         name: ListenerName,
         aliases: &[&str],
         accept: impl FnOnce(Admission<'static>) -> F + Send + 'static,
@@ -134,7 +188,7 @@ impl Links {
             .ok_or_else(|| LinkError::Protocol("not started".into()))?;
         server.listeners.retain(|l| !l.task.is_finished());
         server.listeners.push(Listener {
-            addr,
+            binding,
             name,
             aliases: aliases.iter().map(|s| (*s).to_owned()).collect(),
             task: tokio::spawn(
@@ -151,20 +205,20 @@ impl Links {
             .iter()
             .flat_map(|s| &s.listeners)
             .filter(|l| !l.task.is_finished())
-            .filter_map(|l| l.addr)
+            .filter_map(|l| l.binding.addr)
             .collect()
     }
 
     /// Stop by original URI, bound address, or multicast interface name.
     /// Match full names before considering legacy prefixes.
     pub fn stop_listener(&self, key: &str) -> bool {
-        !self.retire_listeners(key, None).is_empty()
+        self.retire_listeners(key, None)
     }
 
-    fn retire_listeners(&self, key: &str, factory: Option<&Arc<()>>) -> Vec<JoinHandle<()>> {
+    fn retire_listeners(&self, key: &str, factory: Option<&Arc<()>>) -> bool {
         let mut guard = self.server.write();
         let Some(server) = guard.as_mut() else {
-            return Vec::new();
+            return false;
         };
         let suffix = format!("|{key}");
         let exact = |l: &Listener| match factory {
@@ -180,17 +234,11 @@ impl Links {
             None => l.aliases().any(|a| a == key || a.ends_with(&suffix)),
         };
         let prefix = factory.is_none() && !server.listeners.iter().any(exact);
-        let (retired, active): (Vec<_>, _) = std::mem::take(&mut server.listeners)
-            .into_iter()
-            .partition(|l| exact(l) || (prefix && l.aliases().any(|a| a.starts_with(key))));
-        server.listeners = active;
-        retired
-            .into_iter()
-            .map(|l| {
-                l.task.abort();
-                l.task
-            })
-            .collect()
+        let before = server.listeners.len();
+        server
+            .listeners
+            .retain(|l| !(exact(l) || prefix && l.aliases().any(|a| a.starts_with(key))));
+        before != server.listeners.len()
     }
 }
 
@@ -261,10 +309,7 @@ impl yggdrasil_multicast::ListenerFactory for LinksListenerFactory {
     }
 
     async fn stop_listener(&self, interface: &str) {
-        // Rebinding the same port must wait for the old socket to drop.
-        for task in self.links.retire_listeners(interface, Some(&self.id)) {
-            let _ = task.await;
-        }
+        self.links.retire_listeners(interface, Some(&self.id));
     }
 }
 
@@ -272,6 +317,63 @@ impl yggdrasil_multicast::ListenerFactory for LinksListenerFactory {
 mod tests {
     use super::*;
     use yggdrasil_types::PrivateKey;
+
+    #[test]
+    fn stop_releases_the_port_even_while_the_accept_runtime_is_parked() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        };
+        let first = runtime();
+        let second = runtime();
+        let (links, _rx) = Links::new(PrivateKey::generate());
+        let links = Arc::new(links);
+        let ephemeral = "tcp://127.0.0.1:0";
+        let port = first.block_on(async {
+            links.start().await.unwrap();
+            links.listen_uri(ephemeral).await.unwrap()
+        });
+        assert!(links.stop_listener(ephemeral));
+        // The first runtime cannot process the abort until it runs again.
+        second.block_on(async {
+            let uri = format!("tcp://127.0.0.1:{port}");
+            let rebound =
+                tokio::time::timeout(std::time::Duration::from_secs(2), links.listen_uri(&uri))
+                    .await
+                    .expect("rebind depended on scheduling a retired listener")
+                    .unwrap();
+            assert_eq!(port, rebound);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                links.listen_uri(ephemeral),
+            )
+            .await
+            .expect("unrelated bind waited for another socket")
+            .unwrap();
+        });
+        // The reverse lifetime also matters. A retained registration must not
+        // keep its socket open once the accept loop has been cancelled.
+        drop(second);
+        assert!(links.get_listeners().is_empty());
+        std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+        links.stop();
+    }
+
+    #[tokio::test]
+    async fn stop_makes_stream_ports_available_before_the_next_yield() {
+        let (links, _rx) = Links::new(PrivateKey::generate());
+        let links = Arc::new(links);
+        links.start().await.unwrap();
+        let port = links.listen_uri("tcp://127.0.0.1:0").await.unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let uri = format!("tls://{addr}");
+        assert!(links.stop_listener(&addr.to_string()));
+        assert_eq!(links.listen_uri(&uri).await.unwrap(), port);
+        links.stop();
+        std::net::TcpListener::bind(addr).expect("manager stop must release the port");
+    }
 
     #[tokio::test]
     async fn a_late_bind_cannot_join_a_restarted_manager() {
@@ -283,7 +385,13 @@ mod tests {
         links.start().await.unwrap();
         assert!(
             links
-                .register_listener(old, None, ListenerName::direct("old"), &[], |_| async {})
+                .register_listener(
+                    old,
+                    Binding::default(),
+                    ListenerName::direct("old"),
+                    &[],
+                    |_| async {}
+                )
                 .is_err()
         );
         assert!(!links.stop_listener("old"));

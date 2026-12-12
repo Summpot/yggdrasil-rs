@@ -4,6 +4,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
@@ -11,7 +12,7 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
 use super::admission::{Admission, Peer, background_setup};
-use super::server::ListenerName;
+use super::server::{Binding, ListenerName};
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::quic::{accept_stream, create_server_endpoint};
@@ -104,9 +105,11 @@ impl Links {
         let listener = TcpListener::bind(addr).await?;
         let local = listener.local_addr()?;
         let bound = format!("{protocol}://{local}");
+        let (binding, mut connections) =
+            Binding::stream(Some(local), listener, TcpListener::poll_accept);
         self.register_listener(
             admission,
-            Some(local),
+            binding,
             name,
             &[&bound, &local.to_string()],
             move |admission| async move {
@@ -118,8 +121,8 @@ impl Links {
                     pins: Vec::new(),
                 });
                 let mut pending = JoinSet::new();
-                loop {
-                    let (stream, remote) = match listener.accept().await {
+                while let Some(result) = connections.next().await {
+                    let (stream, remote) = match result {
                         Ok(pair) => pair,
                         Err(e) => {
                             warn!(error = %e, protocol = %incoming.protocol, "Accept error");
@@ -149,7 +152,7 @@ impl Links {
         let local = endpoint.local_addr()?;
         self.register_listener(
             admission,
-            Some(local),
+            Binding::quic(local),
             ListenerName::direct(&uri.raw),
             &[&format!("quic://{local}"), &local.to_string()],
             move |admission| async move {
@@ -186,10 +189,12 @@ impl Links {
         let admission = self.task_admission()?;
         let path = uri.unix_path()?.to_owned();
         let listener = crate::unix::bind_listener(std::path::Path::new(&path))?;
+        let (binding, mut connections) =
+            Binding::stream(None, listener, tokio::net::UnixListener::poll_accept);
         let original = uri.raw.clone();
         self.register_listener(
             admission,
-            None,
+            binding,
             ListenerName::direct(&uri.raw),
             &[&path],
             move |admission| async move {
@@ -201,8 +206,8 @@ impl Links {
                     pins: uri.options.pinned_keys,
                 });
                 let mut pending = JoinSet::new();
-                loop {
-                    let (stream, _) = match listener.accept().await {
+                while let Some(result) = connections.next().await {
+                    let (stream, _) = match result {
                         Ok(pair) => pair,
                         Err(e) => {
                             warn!(error = %e, "Unix accept error");
@@ -323,7 +328,7 @@ mod tests {
         links
             .register_listener(
                 admission,
-                None,
+                Binding::default(),
                 ListenerName::direct("retiring"),
                 &[],
                 move |admission| async move {
