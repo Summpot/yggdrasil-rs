@@ -3516,6 +3516,7 @@ dependencies = [
  "yggdrasil-crypto",
  "yggdrasil-types",
  "yggdrasil-wire",
+ "zeroize",
 ]
 
 [[package]]

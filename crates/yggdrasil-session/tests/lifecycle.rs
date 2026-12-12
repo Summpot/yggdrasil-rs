@@ -210,3 +210,34 @@ fn rejected_first_update_preserves_pending_data_for_a_valid_handshake() {
         init.current
     );
 }
+
+#[test]
+fn session_debug_output_omits_group_material_and_plaintext() {
+    use yggdrasil_session::GroupAuth;
+    let auth = GroupAuth::new("sensitive");
+    let data = b"private payload".to_vec();
+    let manager = SessionManager::new(PrivateKey::generate());
+    let peer = PrivateKey::generate().public_key();
+    let WriteResult::NeedInit { init, .. } = manager.write_to(peer, data.clone()) else {
+        panic!()
+    };
+    let (_, Some(buffer)) = manager.session_for_init(&peer, &init) else {
+        panic!()
+    };
+    let incoming = HandleResult::Received {
+        payload: data.clone(),
+    };
+    let outgoing = HandleResult::SendBuffered {
+        dest: peer,
+        data: data.clone(),
+    };
+    let ack = HandleResult::SendAck {
+        dest: peer,
+        ack: yggdrasil_session::SessionAck::new(init),
+        buffered_data: Some(data.clone()),
+    };
+    let formatted = format!("{auth:?} {buffer:?} {incoming:?} {outgoing:?} {ack:?}");
+    assert!(!formatted.contains(&format!("{:?}", auth.preimage())));
+    assert!(!formatted.contains(&format!("{data:?}")));
+    assert_eq!(buffer.data, Some(data));
+}

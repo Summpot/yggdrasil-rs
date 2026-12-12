@@ -2,6 +2,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 use yggdrasil_crypto::{
     box_crypto::{self, BoxPriv, BoxPub},
@@ -39,8 +40,8 @@ fn next_session_seq() -> u64 {
 }
 
 /// Init and Ack authenticate the same bytes, excluding the outer packet tag.
-fn signed_bytes(auth: &GroupAuth, ephemeral: &BoxPub, fields: &[u8]) -> Vec<u8> {
-    [auth.preimage(), ephemeral.as_bytes().as_slice(), fields].concat()
+fn signed_bytes(auth: &GroupAuth, ephemeral: &BoxPub, fields: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new([auth.preimage(), ephemeral.as_bytes().as_slice(), fields].concat())
 }
 
 /// Session initialization message.

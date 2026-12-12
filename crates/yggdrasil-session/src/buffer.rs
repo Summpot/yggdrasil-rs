@@ -7,7 +7,6 @@ use yggdrasil_crypto::box_crypto::{BoxPriv, BoxPub};
 use crate::SessionInit;
 
 /// Buffer for session data before the session is established.
-#[derive(Debug)]
 pub struct SessionBuffer {
     /// Buffered data to send once session is established.
     pub data: Option<Vec<u8>>,
@@ -41,5 +40,14 @@ impl SessionBuffer {
     /// Check if this buffer has expired.
     pub fn is_expired(&self, timeout: std::time::Duration) -> bool {
         self.created_at.elapsed() > timeout
+    }
+}
+
+impl std::fmt::Debug for SessionBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionBuffer")
+            .field("bytes", &self.data.as_ref().map(Vec::len))
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
     }
 }

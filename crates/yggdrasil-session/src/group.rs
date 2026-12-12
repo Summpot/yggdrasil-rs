@@ -6,11 +6,12 @@
 //! The on-wire packet format is unchanged.
 
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 /// Domain-separated group password used in session handshake signatures.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct GroupAuth {
-    secret: Option<[u8; 32]>,
+    secret: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl GroupAuth {
@@ -27,7 +28,7 @@ impl GroupAuth {
         hasher.update(b"ironwood/encrypted\x00");
         hasher.update(password.as_bytes());
         Self {
-            secret: Some(hasher.finalize().into()),
+            secret: Some(Zeroizing::new(hasher.finalize().into())),
         }
     }
 
@@ -39,5 +40,13 @@ impl GroupAuth {
     /// Signature preimage bytes, or an empty slice when disabled.
     pub fn preimage(&self) -> &[u8] {
         self.secret.as_ref().map(|s| s.as_slice()).unwrap_or(&[])
+    }
+}
+
+impl std::fmt::Debug for GroupAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GroupAuth")
+            .field("enabled", &self.is_enabled())
+            .finish_non_exhaustive()
     }
 }

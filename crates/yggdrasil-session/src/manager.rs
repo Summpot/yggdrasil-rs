@@ -302,7 +302,6 @@ impl SessionManager {
 }
 
 /// Result of handling incoming session data.
-#[derive(Debug)]
 pub enum HandleResult {
     /// Data was ignored (e.g., dummy packet).
     Ignored,
@@ -320,6 +319,37 @@ pub enum HandleResult {
     },
     /// Need to send buffered data.
     SendBuffered { dest: PublicKey, data: Vec<u8> },
+}
+
+impl std::fmt::Debug for HandleResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ignored => f.write_str("Ignored"),
+            Self::Error => f.write_str("Error"),
+            Self::Received { payload } => f
+                .debug_struct("Received")
+                .field("bytes", &payload.len())
+                .finish_non_exhaustive(),
+            Self::SendInit { dest, .. } => f
+                .debug_struct("SendInit")
+                .field("dest", dest)
+                .finish_non_exhaustive(),
+            Self::SendAck {
+                dest,
+                buffered_data,
+                ..
+            } => f
+                .debug_struct("SendAck")
+                .field("dest", dest)
+                .field("buffered_bytes", &buffered_data.as_ref().map(Vec::len))
+                .finish_non_exhaustive(),
+            Self::SendBuffered { dest, data } => f
+                .debug_struct("SendBuffered")
+                .field("dest", dest)
+                .field("bytes", &data.len())
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Result of a write operation.
