@@ -8,6 +8,8 @@ rust-version.workspace = true
 description = "Cryptographic operations for the Yggdrasil network"
 
 [dependencies]
+zeroize.workspace = true
+subtle.workspace = true
 yggdrasil-types.workspace = true
 x25519-dalek.workspace = true
 curve25519-dalek.workspace = true

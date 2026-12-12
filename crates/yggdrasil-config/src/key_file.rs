@@ -1,6 +1,7 @@
 //! Ed25519 file compatibility shared by config input and both CLI modes.
 
 use std::path::Path;
+use zeroize::Zeroizing;
 
 use base64::{DecodeError, Engine as _, engine::general_purpose::STANDARD};
 use yggdrasil_types::{PrivateKey, sizes::PRIVATE_SEED_SIZE};
@@ -19,15 +20,19 @@ impl NodeConfig {
     /// Export the configured seed in the original 64-column PKCS#8 PEM format.
     pub fn private_key_pem(&self) -> Result<String, ConfigError> {
         let key = self.get_private_key()?;
-        let mut der = [0; DER_SIZE];
+        let mut der = Zeroizing::new([0; DER_SIZE]);
         der[..HEADER.len()].copy_from_slice(HEADER);
         der[HEADER.len()..].copy_from_slice(key.seed());
-        Ok(format!("{BEGIN}\n{}\n{END}\n", STANDARD.encode(&der)))
+        Ok(format!(
+            "{BEGIN}\n{}\n{END}\n",
+            STANDARD.encode(der.as_slice())
+        ))
     }
 }
 
 pub(super) fn load(path: &Path) -> Result<PrivateKey, ConfigError> {
-    let data = std::fs::read(path).map_err(|e| ConfigError::KeyFile(e.to_string()))?;
+    let data =
+        Zeroizing::new(std::fs::read(path).map_err(|e| ConfigError::KeyFile(e.to_string()))?);
     parse(&data)
 }
 
@@ -46,21 +51,23 @@ fn parse(data: &[u8]) -> Result<PrivateKey, ConfigError> {
 
     // The existing reader stops at the first '=' and ignores partial bytes.
     // Complete the last quartet with zero bits, then discard the extra bytes.
-    let mut encoded = body
-        .chars()
-        .take_while(|&c| c != '=')
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .into_bytes();
+    let mut encoded = Zeroizing::new(
+        body.chars()
+            .take_while(|&c| c != '=')
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .into_bytes(),
+    );
     let len = encoded.len() * 3 / 4;
-    encoded.resize(encoded.len().next_multiple_of(4), b'A');
-    let mut der = STANDARD.decode(&encoded).map_err(|e| {
+    let padded_len = encoded.len().next_multiple_of(4);
+    encoded.resize(padded_len, b'A');
+    let mut der = Zeroizing::new(STANDARD.decode(encoded.as_slice()).map_err(|e| {
         let detail = match e {
             DecodeError::InvalidByte(_, b) => format!("Invalid base64 character: {}", b as char),
             _ => e.to_string(),
         };
         ConfigError::KeyFile(format!("Invalid base64: {detail}"))
-    })?;
+    })?);
     der.truncate(len);
 
     // Older files may contain a longer prefix. Keep taking the final seed.

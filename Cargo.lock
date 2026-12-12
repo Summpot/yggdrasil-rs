@@ -3450,6 +3450,7 @@ dependencies = [
  "thiserror 2.0.17",
  "tracing",
  "yggdrasil-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -3462,10 +3463,12 @@ dependencies = [
  "hex",
  "salsa20",
  "sha2",
+ "subtle",
  "typenum",
  "x25519-dalek",
  "xsalsa20poly1305",
  "yggdrasil-types",
+ "zeroize",
 ]
 
 [[package]]
@@ -3558,7 +3561,9 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "rand_core 0.6.4",
+ "subtle",
  "thiserror 2.0.17",
+ "zeroize",
 ]
 
 [[package]]
