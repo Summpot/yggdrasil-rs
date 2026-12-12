@@ -10,6 +10,11 @@ use tokio::sync::{Mutex, watch};
 use tun_rs::{AsyncDevice, DeviceBuilder};
 use yggdrasil_address::{Address, NETWORK_PREFIX, Subnet};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::delete_route;
+
 /// TUN adapter errors.
 #[derive(Debug, Error)]
 pub enum TunError {
@@ -106,12 +111,13 @@ fn installed_route(route: Route, result: io::Result<()>) -> Result<Option<Route>
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+async fn delete_route(route: &Route) -> io::Result<()> {
+    RouteHandle::new()?.delete(route).await
+}
+
 async fn remove_route(route: &Route) {
-    let result = match RouteHandle::new() {
-        Ok(handle) => handle.delete(route).await,
-        Err(error) => Err(error),
-    };
-    if let Err(error) = result {
+    if let Err(error) = delete_route(route).await {
         tracing::warn!(%error, dest = %format_args!("{}/{}", route.destination, route.prefix), "Failed to remove global Yggdrasil route");
     }
 }

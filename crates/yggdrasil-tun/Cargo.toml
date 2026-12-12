@@ -15,6 +15,12 @@ thiserror.workspace = true
 tun-rs.workspace = true
 net-route.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Inspect the same kernel messages as net-route when retiring an owned route.
+futures.workspace = true
+netlink-packet-route = "0.19"
+rtnetlink = "0.14"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 

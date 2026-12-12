@@ -3465,7 +3465,10 @@ dependencies = [
 name = "yggdrasil-tun"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "net-route",
+ "netlink-packet-route 0.19.0",
+ "rtnetlink",
  "thiserror 2.0.17",
  "tokio",
  "tracing",
