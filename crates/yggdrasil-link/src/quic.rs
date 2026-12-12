@@ -14,7 +14,16 @@ use yggdrasil_types::PublicKey;
 use crate::framed::{FrameReader, frame_len};
 use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 
-/// Bound the time to open a stream on both the adapter and manager paths.
+pub(crate) async fn open_stream(
+    connection: &Connection,
+) -> Result<(SendStream, RecvStream), LinkError> {
+    connection
+        .open_bi()
+        .await
+        .map_err(|e| LinkError::Protocol(format!("failed to open QUIC stream: {e}")))
+}
+
+/// Bound the time to accept a stream on both the adapter and manager paths.
 pub(crate) async fn accept_stream(
     connection: &Connection,
 ) -> Result<(SendStream, RecvStream), LinkError> {
@@ -31,7 +40,7 @@ pub struct QuicLink {
     send_stream: Mutex<SendStream>,
     recv_stream: Mutex<FrameReader<RecvStream>>,
     connected: AtomicBool,
-    config: LinkConfig,
+    limit: usize,
 }
 
 impl QuicLink {
@@ -42,17 +51,32 @@ impl QuicLink {
         outbound: bool,
         config: LinkConfig,
     ) -> Result<Self, LinkError> {
+        Self::establish(connection, remote_key, outbound, config, open_stream).await
+    }
+
+    /// Accept an incoming QUIC connection and create a link.
+    pub async fn accept(
+        connection: Connection,
+        remote_key: PublicKey,
+        config: LinkConfig,
+    ) -> Result<Self, LinkError> {
+        Self::establish(connection, remote_key, false, config, accept_stream).await
+    }
+
+    async fn establish(
+        connection: Connection,
+        remote_key: PublicKey,
+        outbound: bool,
+        config: LinkConfig,
+        stream: impl AsyncFnOnce(&Connection) -> Result<(SendStream, RecvStream), LinkError>,
+    ) -> Result<Self, LinkError> {
         let remote_addr = connection.remote_address();
         let local_addr = connection
             .local_ip()
             .map(|ip| SocketAddr::new(ip, 0))
             .unwrap_or_else(|| SocketAddr::new([0, 0, 0, 0].into(), 0));
 
-        // Open a bidirectional stream for communication
-        let (send_stream, recv_stream) = connection
-            .open_bi()
-            .await
-            .map_err(|e| LinkError::Protocol(format!("failed to open QUIC stream: {}", e)))?;
+        let (send_stream, recv_stream) = stream(&connection).await?;
 
         Ok(Self {
             info: LinkInfo {
@@ -67,38 +91,7 @@ impl QuicLink {
             send_stream: Mutex::new(send_stream),
             recv_stream: Mutex::new(FrameReader::new(recv_stream)),
             connected: AtomicBool::new(true),
-            config,
-        })
-    }
-
-    /// Accept an incoming QUIC connection and create a link.
-    pub async fn accept(
-        connection: Connection,
-        remote_key: PublicKey,
-        config: LinkConfig,
-    ) -> Result<Self, LinkError> {
-        let remote_addr = connection.remote_address();
-        let local_addr = connection
-            .local_ip()
-            .map(|ip| SocketAddr::new(ip, 0))
-            .unwrap_or_else(|| SocketAddr::new([0, 0, 0, 0].into(), 0));
-
-        let (send_stream, recv_stream) = accept_stream(&connection).await?;
-
-        Ok(Self {
-            info: LinkInfo {
-                remote_key,
-                remote_addr,
-                local_addr,
-                link_type: "quic".to_string(),
-                outbound: false,
-                established: Instant::now(),
-            },
-            connection,
-            send_stream: Mutex::new(send_stream),
-            recv_stream: Mutex::new(FrameReader::new(recv_stream)),
-            connected: AtomicBool::new(true),
-            config,
+            limit: config.max_message_size,
         })
     }
 
@@ -119,18 +112,18 @@ impl Link for QuicLink {
             return Err(LinkError::Closed);
         }
 
-        let len = frame_len(data.len(), self.config.max_message_size)?;
+        let len = frame_len(data.len(), self.limit)?;
         let mut stream = self.send_stream.lock().await;
 
         // Write length prefix (2 bytes, big endian)
         stream
             .write_all(&len.to_be_bytes())
             .await
-            .map_err(|e| LinkError::Io(std::io::Error::other(e)))?;
+            .map_err(|e| LinkError::Io(io::Error::other(e)))?;
         stream
             .write_all(data)
             .await
-            .map_err(|e| LinkError::Io(std::io::Error::other(e)))?;
+            .map_err(|e| LinkError::Io(io::Error::other(e)))?;
 
         Ok(())
     }
@@ -143,20 +136,16 @@ impl Link for QuicLink {
         self.recv_stream
             .lock()
             .await
-            .recv(self.config.max_message_size)
+            .recv(self.limit)
             .await
-            .map_err(|error| {
-                // Preserve the standalone QUIC adapter's original error contract.
-                match error {
-                    LinkError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                        LinkError::Closed
-                    }
-                    LinkError::Io(e) => LinkError::Io(match e.downcast::<quinn::ReadError>() {
-                        Ok(e) => io::Error::other(e),
-                        Err(e) => e,
-                    }),
-                    other => other,
-                }
+            // Preserve the standalone QUIC adapter's original error contract.
+            .map_err(|error| match error {
+                LinkError::Io(e) if e.kind() == io::ErrorKind::UnexpectedEof => LinkError::Closed,
+                LinkError::Io(e) => LinkError::Io(match e.downcast::<quinn::ReadError>() {
+                    Ok(e) => io::Error::other(e),
+                    Err(e) => e,
+                }),
+                other => other,
             })
     }
 

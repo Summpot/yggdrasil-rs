@@ -179,6 +179,53 @@ async fn quic_pair() -> (
 }
 
 #[tokio::test]
+async fn quic_links_keep_direction_addresses_and_limits_on_both_sides() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        // The caller controls the flag even when opening the stream.
+        for outbound in [true, false] {
+            let (_client, _server, dial, accept) = quic_pair().await;
+            let dial_addr = dial.remote_address();
+            let accept_addr = accept.remote_address();
+            let a = QuicLink::new(dial, PublicKey::default(), outbound, config())
+                .await
+                .unwrap();
+            a.send(b"first").await.unwrap();
+            let b = QuicLink::accept(accept, PublicKey::default(), config())
+                .await
+                .unwrap();
+            assert_eq!(b.recv().await.unwrap(), b"first");
+            assert_eq!(a.info().outbound, outbound);
+            assert!(!b.info().outbound);
+            for (link, addr) in [(&a, dial_addr), (&b, accept_addr)] {
+                assert_eq!(link.info().link_type, "quic");
+                assert_eq!(link.info().remote_addr, addr);
+                assert_eq!(link.connection().remote_address(), addr);
+                assert_eq!(link.info().local_addr.port(), 0);
+                assert!(matches!(
+                    link.send(&[0; 258]).await,
+                    Err(LinkError::MessageTooLarge {
+                        size: 258,
+                        max: 257
+                    })
+                ));
+            }
+            let mut reply = a.recv();
+            assert!(futures::poll!(&mut reply).is_pending());
+            a.send(&[]).await.unwrap();
+            assert!(b.recv().await.unwrap().is_empty());
+            b.send(&[7; 257]).await.unwrap();
+            assert_eq!(reply.await.unwrap(), [7; 257]);
+            a.close().await.unwrap();
+            assert!(!a.is_connected());
+            assert!(matches!(a.recv().await, Err(LinkError::Closed)));
+            assert!(matches!(a.send(&[]).await, Err(LinkError::Closed)));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn quic_adapter_resumes_an_interrupted_frame_and_recognizes_stream_end() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let bytes = b"\0\x03abc\0\0\0\x01d";

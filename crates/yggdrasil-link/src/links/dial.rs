@@ -12,7 +12,7 @@ use super::admission::{Admission, Peer, background_setup};
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::interface::dial_tcp_on;
-use crate::quic::create_client_endpoint_on;
+use crate::quic::{create_client_endpoint_on, open_stream};
 use crate::socks::{parse_socks_url, socks5_dial_on};
 use crate::stream::QuicBiStream;
 use crate::tls::create_insecure_client_config;
@@ -205,10 +205,7 @@ async fn dial_quic(
         .map_err(|e| LinkError::Protocol(format!("QUIC handshake: {e}")))?;
     let remote_addr = conn.remote_address();
     let local_addr = endpoint.local_addr().unwrap_or(bind);
-    let (send, recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| LinkError::Protocol(format!("failed to open QUIC stream: {e}")))?;
+    let (send, recv) = open_stream(&conn).await?;
     let stream = QuicBiStream::new(send, recv, conn, Some(endpoint));
     Ok((stream, remote_addr, local_addr))
 }
