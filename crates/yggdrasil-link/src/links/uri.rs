@@ -6,6 +6,7 @@ use url::Url;
 use yggdrasil_types::PublicKey;
 
 use crate::LinkError;
+use crate::link::PASSWORD;
 
 /// Minimum `?maxbackoff=` duration accepted in a peering URI.
 pub const MINIMUM_BACKOFF: Duration = Duration::from_secs(5);
@@ -45,7 +46,6 @@ fn parse_url(uri: &str) -> Result<Url, LinkError> {
 }
 
 const PIN: &str = "key";
-const PASSWORD: &str = "password";
 
 fn parse_pin(value: &str) -> Result<PublicKey, LinkError> {
     let bytes = hex::decode(value.trim()).map_err(|_| LinkError::PinnedKeyInvalid)?;
@@ -145,32 +145,6 @@ impl PeerUri {
         if self.options.password.is_empty() {
             self.options.password.extend_from_slice(password);
         }
-    }
-
-    /// Only the node handshake consumes the peering password. HTTP proxies
-    /// may rely on the exact escaping and order of other query parameters.
-    pub(super) fn websocket_uri(&self) -> String {
-        let raw = self.raw.split('#').next().unwrap_or_default();
-        let (base, query) = raw.split_once('?').unwrap_or((raw, ""));
-        let mut target = base.to_owned();
-        if base
-            .split_once("://")
-            .is_some_and(|(_, rest)| !rest.contains('/'))
-        {
-            target.push('/');
-        }
-        let mut separator = '?';
-        for pair in query.split('&').filter(|_| !query.is_empty()) {
-            let secret = url::form_urlencoded::parse(pair.as_bytes())
-                .next()
-                .is_some_and(|(key, _)| key == PASSWORD);
-            if !secret {
-                target.push(separator);
-                target.push_str(pair);
-                separator = '&';
-            }
-        }
-        target
     }
 
     fn host_port(&self) -> Result<String, LinkError> {

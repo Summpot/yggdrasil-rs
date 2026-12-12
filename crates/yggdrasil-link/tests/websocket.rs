@@ -78,3 +78,59 @@ async fn password_is_still_used_by_the_peer_handshake_and_original_identity() {
         b.stop();
     }
 }
+
+#[tokio::test]
+async fn standalone_adapter_uses_the_complete_ygg_ws_client_handshake() {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::{MaybeTlsStream, accept_hdr_async};
+    use yggdrasil_link::{Link, LinkConfig, WebSocketLink};
+    use yggdrasil_types::PublicKey;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let uri = format!(
+        "ws://{addr}/peer?origin=https%3A%2F%2Fexample.test&origin=second&password=private"
+    );
+    let server = async {
+        let (tcp, remote) = listener.accept().await.unwrap();
+        let ws = accept_hdr_async(
+            MaybeTlsStream::Plain(tcp),
+            |req: &Request, mut resp: Response| {
+                assert_eq!(req.headers()["sec-websocket-protocol"], "ygg-ws");
+                assert_eq!(req.headers()["origin"], "https://example.test");
+                assert_eq!(req.uri().path(), "/peer");
+                assert!(!req.uri().to_string().contains("private"));
+                resp.headers_mut().insert(
+                    "Sec-WebSocket-Protocol",
+                    http::HeaderValue::from_static("ygg-ws"),
+                );
+                Ok(resp)
+            },
+        )
+        .await
+        .unwrap();
+        WebSocketLink::from_accepted(
+            ws,
+            PublicKey::default(),
+            remote,
+            addr,
+            false,
+            LinkConfig::default(),
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let client = WebSocketLink::connect(&uri, PublicKey::default(), LinkConfig::default());
+        let (client, server) = tokio::join!(client, server);
+        let client = client.unwrap();
+        assert_eq!(client.info().remote_addr, addr);
+        assert_eq!(client.info().link_type, "ws");
+        client.send(b"outbound").await.unwrap();
+        assert_eq!(server.recv().await.unwrap(), b"outbound");
+        server.send(b"inbound").await.unwrap();
+        assert_eq!(client.recv().await.unwrap(), b"inbound");
+        client.close().await.unwrap();
+        assert!(!client.is_connected());
+    })
+    .await
+    .unwrap();
+}

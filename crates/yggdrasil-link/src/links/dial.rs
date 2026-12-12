@@ -99,14 +99,13 @@ impl Links {
                 let (tcp, remote, local) = dial_tcp_on(endpoint.resolve().await?, sintf).await?;
                 let peer = peer(remote, local);
                 let origin = options.origin.as_deref();
-                let target = endpoint.websocket_uri();
                 if protocol == "wss" {
                     // Preserve the WSS default server name.
                     let tls = wrap_client_tls(tcp, None).await?;
-                    let stream = connect_ygg_websocket(tls, &target, origin).await?;
+                    let stream = connect_ygg_websocket(tls, &endpoint.raw, origin).await?;
                     self.establish(stream, peer).await
                 } else {
-                    let stream = connect_ygg_websocket(tcp, &target, origin).await?;
+                    let stream = connect_ygg_websocket(tcp, &endpoint.raw, origin).await?;
                     self.establish(stream, peer).await
                 }
             }

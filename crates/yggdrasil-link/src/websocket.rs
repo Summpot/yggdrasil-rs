@@ -17,15 +17,15 @@ use tokio::sync::Mutex;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
 use yggdrasil_types::PublicKey;
 
-use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
+use crate::link::{Link, LinkConfig, LinkError, LinkInfo, PASSWORD};
+
+const SUBPROTOCOL: &str = "ygg-ws";
 
 /// A WebSocket link (ws:// or wss://).
 pub struct WebSocketLink {
     info: LinkInfo,
     ws_stream: Mutex<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     connected: AtomicBool,
-    #[allow(dead_code)]
-    config: LinkConfig,
 }
 
 impl WebSocketLink {
@@ -33,25 +33,16 @@ impl WebSocketLink {
     pub async fn connect(
         uri: &str,
         remote_key: PublicKey,
-        config: LinkConfig,
+        _config: LinkConfig,
     ) -> Result<Self, LinkError> {
-        // Connect to the WebSocket server with ygg-ws subprotocol
-        let mut request = http::Request::builder()
-            .uri(uri)
-            .header("Sec-WebSocket-Protocol", "ygg-ws");
-        if let Ok(parsed) = url::Url::parse(uri) {
-            if let Some(origin) = parsed
+        // The original standalone adapter takes the first origin override.
+        let origin = url::Url::parse(uri).ok().and_then(|parsed| {
+            parsed
                 .query_pairs()
                 .find(|(k, _)| k == "origin")
                 .map(|(_, v)| v.into_owned())
-            {
-                request = request.header("Origin", origin);
-            }
-        }
-        let request = request.body(()).map_err(|e| {
-            LinkError::Protocol(format!("failed to build WebSocket request: {}", e))
-        })?;
-
+        });
+        let request = client_request(uri, origin.as_deref())?;
         let (ws_stream, _response) = connect_async(request)
             .await
             .map_err(|e| LinkError::Protocol(format!("WebSocket connection failed: {}", e)))?;
@@ -84,7 +75,6 @@ impl WebSocketLink {
             },
             ws_stream: Mutex::new(ws_stream),
             connected: AtomicBool::new(true),
-            config,
         })
     }
 
@@ -95,7 +85,7 @@ impl WebSocketLink {
         remote_addr: SocketAddr,
         local_addr: SocketAddr,
         is_secure: bool,
-        config: LinkConfig,
+        _config: LinkConfig,
     ) -> Self {
         let link_type = if is_secure { "wss" } else { "ws" };
 
@@ -110,7 +100,6 @@ impl WebSocketLink {
             },
             ws_stream: Mutex::new(ws_stream),
             connected: AtomicBool::new(true),
-            config,
         }
     }
 }
@@ -182,13 +171,53 @@ impl Link for WebSocketLink {
     }
 }
 
-/// HTTP URI used for the WebSocket handshake. TLS is already applied for wss.
-fn ws_handshake_uri(uri: &str) -> String {
-    if let Some(rest) = uri.strip_prefix("wss://") {
-        format!("ws://{rest}")
-    } else {
-        uri.to_string()
+/// Only the node handshake consumes the peering password. HTTP proxies
+/// may rely on the exact escaping and order of other query parameters.
+fn websocket_uri(uri: &str) -> String {
+    let raw = uri.split('#').next().unwrap_or_default();
+    let (base, query) = raw.split_once('?').unwrap_or((raw, ""));
+    let mut target = base.to_owned();
+    if base
+        .split_once("://")
+        .is_some_and(|(_, rest)| !rest.contains('/'))
+    {
+        target.push('/');
     }
+    if query.is_empty() {
+        return target;
+    }
+    let mut separator = '?';
+    for pair in query.split('&') {
+        let secret = url::form_urlencoded::parse(pair.as_bytes())
+            .next()
+            .is_some_and(|(key, _)| key == PASSWORD);
+        if !secret {
+            target.push(separator);
+            target.push_str(pair);
+            separator = '&';
+        }
+    }
+    target
+}
+
+fn client_request(uri: &str, origin: Option<&str>) -> Result<http::Request<()>, LinkError> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let handshake_uri = websocket_uri(uri);
+    let mut request = handshake_uri
+        .into_client_request()
+        .map_err(|e| LinkError::Protocol(format!("failed to build WebSocket request: {e}")))?;
+    request.headers_mut().insert(
+        "Sec-WebSocket-Protocol",
+        http::HeaderValue::from_static(SUBPROTOCOL),
+    );
+    if let Some(origin) = origin {
+        let value = http::HeaderValue::from_str(origin)
+            .map_err(|e| LinkError::Protocol(format!("invalid Origin header: {e}")))?;
+        request.headers_mut().insert("Origin", value);
+    }
+
+    Ok(request)
 }
 
 /// Client handshake over an existing byte stream (TCP or TLS).
@@ -200,22 +229,15 @@ pub async fn connect_ygg_websocket<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-
-    let handshake_uri = ws_handshake_uri(uri);
-    let mut request = handshake_uri.into_client_request().map_err(|e| {
-        LinkError::Protocol(format!("failed to build WebSocket request: {e}"))
-    })?;
-    request.headers_mut().insert(
-        "Sec-WebSocket-Protocol",
-        http::HeaderValue::from_static("ygg-ws"),
-    );
-    if let Some(origin) = origin {
-        let value = http::HeaderValue::from_str(origin)
-            .map_err(|e| LinkError::Protocol(format!("invalid Origin header: {e}")))?;
-        request.headers_mut().insert("Origin", value);
-    }
-
+    // TLS is already applied on the caller's byte stream.
+    let plain;
+    let uri = if let Some(rest) = uri.strip_prefix("wss://") {
+        plain = format!("ws://{rest}");
+        &plain
+    } else {
+        uri
+    };
+    let request = client_request(uri, origin)?;
     let (ws, _response) = tokio_tungstenite::client_async(request, stream)
         .await
         .map_err(|e| LinkError::Protocol(format!("WebSocket connection failed: {e}")))?;
@@ -241,12 +263,9 @@ where
     let mut buf = Vec::new();
     let mut byte = [0u8; 1];
     while buf.len() < 8192 {
-        stream
-            .read_exact(&mut byte)
-            .await
-            .map_err(LinkError::Io)?;
+        stream.read_exact(&mut byte).await.map_err(LinkError::Io)?;
         buf.push(byte[0]);
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        if buf.ends_with(b"\r\n\r\n") {
             return Ok(buf);
         }
     }
@@ -304,7 +323,10 @@ where
     use tokio::io::AsyncWriteExt;
     let head = read_http_head(&mut stream).await?;
     if is_health_request(&head) {
-        stream.write_all(HEALTH_RESPONSE).await.map_err(LinkError::Io)?;
+        stream
+            .write_all(HEALTH_RESPONSE)
+            .await
+            .map_err(LinkError::Io)?;
         stream.flush().await.map_err(LinkError::Io)?;
         return Ok(None);
     }
@@ -316,9 +338,7 @@ where
 }
 
 /// Server handshake; requires the `ygg-ws` subprotocol.
-pub async fn accept_ygg_websocket<S>(
-    stream: S,
-) -> Result<crate::stream::WsByteStream<S>, LinkError>
+pub async fn accept_ygg_websocket<S>(stream: S) -> Result<crate::stream::WsByteStream<S>, LinkError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -331,19 +351,18 @@ where
             .and_then(|v| v.to_str().ok())
             .map(|s| {
                 s.split(',')
-                    .any(|p| p.trim().eq_ignore_ascii_case("ygg-ws"))
+                    .any(|p| p.trim().eq_ignore_ascii_case(SUBPROTOCOL))
             })
             .unwrap_or(false);
         if !has_ygg {
-            let mut err = http::Response::new(Some(
-                "client must speak the ygg-ws subprotocol".to_string(),
-            ));
+            let mut err =
+                http::Response::new(Some("client must speak the ygg-ws subprotocol".to_string()));
             *err.status_mut() = http::StatusCode::BAD_REQUEST;
             return Err(err);
         }
         response.headers_mut().insert(
             "Sec-WebSocket-Protocol",
-            http::HeaderValue::from_static("ygg-ws"),
+            http::HeaderValue::from_static(SUBPROTOCOL),
         );
         Ok(response)
     };

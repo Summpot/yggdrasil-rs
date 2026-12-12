@@ -6,6 +6,9 @@ use std::time::Instant;
 use async_trait::async_trait;
 use yggdrasil_types::PublicKey;
 
+/// Reserved URI option for the node handshake.
+pub(crate) const PASSWORD: &str = "password";
+
 /// Link configuration.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {

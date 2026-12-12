@@ -81,7 +81,24 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   The Windows executables matched on 42 help/error probes and 70 config
   probes, masking generated random keys only. Run CLI tests with
   `cargo test --locked -p yggdrasil --test cli_admin --test cli_config`.
-- [ ] Isolate link, routing, discovery and TUN changes from daemon orchestration.
+- [x] Separate URI parsing, source binding, dialing, listeners and admission.
+  Standalone stream adapters still use two-byte lengths. The live peer
+  protocol uses varints. Oversized frames and backoff values return errors.
+  Source binding now works on a single-thread runtime.
+- [x] Retire aliases with the listener, await multicast socket closure and
+  cancel incomplete handshakes. Reject stale registration after a restart
+  and concurrent duplicate URIs. On Linux the four listener regression
+  tests passed 30 consecutive runs. Both platforms tested all transports.
+- [x] Validate URL key pins independently for externally supplied streams.
+  Keep opaque stream labels and per-transport priority and SNI behavior.
+  Exclude every decoded peering password option from WebSocket HTTP
+  requests. Preserve proxy path and other query bytes. A local capture
+  previously contained the password. The original admin URI is unchanged.
+- [x] Wait for both peer events before testing rates. Repeating the Linux
+  baseline test reproduced 28 failures in a 160-run series. The revised
+  test passed 100 consecutive attempts.
+- [ ] Bound persistent retry tasks to configured peers and verify removal.
+- [ ] Isolate routing, discovery and TUN changes from daemon orchestration.
 - [ ] Remove verified dead edges and recheck workspace, CLI, packaging and API.
 
 The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
