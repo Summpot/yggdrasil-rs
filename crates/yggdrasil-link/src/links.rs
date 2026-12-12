@@ -740,13 +740,7 @@ impl Links {
             return Err(LinkError::Protocol("not started".to_string()));
         }
         let path = unix_path_from_uri(uri)?;
-        if std::path::Path::new(&path).exists() {
-            let _ = std::fs::remove_file(&path);
-        }
-        if let Some(parent) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let listener = tokio::net::UnixListener::bind(&path)?;
+        let listener = crate::unix::bind_listener(std::path::Path::new(&path))?;
         info!(path = %path, "Unix listener started");
 
         let links = Arc::clone(self);

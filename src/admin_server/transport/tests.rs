@@ -164,3 +164,22 @@ async fn a_single_oversized_line_has_bounded_cost() {
     assert_eq!(data.len() - input.len(), ADMIN_MAX_REQUEST_BYTES + 1);
     assert_eq!(line.len(), ADMIN_MAX_REQUEST_BYTES + 1);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn admin_never_replaces_a_regular_file() {
+    let dir = std::env::temp_dir().join(format!("ygg-admin-file-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("config");
+    std::fs::write(&path, "keep").unwrap();
+    let server = server(&format!("unix://{}", path.display()));
+    let result = server.start().await;
+    let content = std::fs::read_to_string(&path);
+    server.stop().await.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(
+        matches!(result, Err(AdminServerError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists)
+    );
+    assert_eq!(content.unwrap(), "keep");
+}

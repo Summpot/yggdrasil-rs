@@ -87,14 +87,7 @@ impl Listener {
             }
             #[cfg(unix)]
             Endpoint::Unix(path) => {
-                let socket = std::path::Path::new(path);
-                if socket.exists() {
-                    std::fs::remove_file(socket)?;
-                }
-                if let Some(parent) = socket.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let listener = UnixListener::bind(socket)?;
+                let listener = yggdrasil_link::unix::bind_listener(std::path::Path::new(path))?;
                 tracing::info!(path, "Admin socket listening on Unix socket");
                 Ok(Self::Unix(listener))
             }
