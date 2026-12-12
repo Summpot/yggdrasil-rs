@@ -1,6 +1,7 @@
 //! Service management commands for yggdrasil daemon.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use service_manager::{
@@ -8,8 +9,25 @@ use service_manager::{
     ServiceStatusCtx, ServiceStopCtx, ServiceUninstallCtx,
 };
 
-use crate::cli::ServiceCommand;
-use crate::utils::{default_config_path, ensure_config_file};
+mod config;
+
+use crate::cli::{LogLevel, ServiceCommand};
+use config::{default_config_path, ensure_config_file};
+
+fn run_args(config: PathBuf, level: LogLevel, log_file: Option<PathBuf>) -> Vec<OsString> {
+    let mut args = vec![
+        "run".into(),
+        "--config".into(),
+        config.into_os_string(),
+        "--log-level".into(),
+        level.to_string().into(),
+    ];
+    if let Some(path) = log_file {
+        args.push("--log-file".into());
+        args.push(path.into_os_string());
+    }
+    args
+}
 
 /// Helper to create and configure a service manager
 fn get_service_manager(
@@ -43,15 +61,7 @@ pub fn handle_service_command(action: ServiceCommand) -> Result<()> {
             generate_config,
             disable_restart_on_failure,
         } => {
-            let label: ServiceLabel = label.parse()?;
-            let mut manager = <dyn ServiceManager>::native()
-                .context("Failed to detect service management platform")?;
-
-            if user {
-                manager
-                    .set_level(ServiceLevel::User)
-                    .context("Service manager does not support user-level services")?;
-            }
+            let (manager, label) = get_service_manager(label, user)?;
 
             // Determine program path (current executable)
             let program = std::env::current_exe().context("Failed to locate current executable")?;
@@ -60,19 +70,7 @@ pub fn handle_service_command(action: ServiceCommand) -> Result<()> {
             let config_path = config.unwrap_or_else(default_config_path);
             ensure_config_file(&config_path, generate_config)?;
 
-            // Build arguments to run the daemon with fixed config
-            let mut args: Vec<OsString> = vec![OsString::from("run")];
-            args.push(OsString::from("--config"));
-            args.push(config_path.into_os_string());
-
-            // Apply log level and optional file
-            args.push(OsString::from("--log-level"));
-            args.push(OsString::from(log_level.to_string()));
-            if let Some(log_path) = log_file {
-                args.push(OsString::from("--log-file"));
-                args.push(log_path.into_os_string());
-            }
-
+            let args = run_args(config_path, log_level, log_file);
             let install_ctx = ServiceInstallCtx {
                 label,
                 program,
@@ -120,4 +118,27 @@ pub fn handle_service_command(action: ServiceCommand) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn installed_arguments_parse_as_the_intended_daemon_invocation() {
+        let config = PathBuf::from("config with spaces/yggdrasil.conf");
+        for file in [None, Some(PathBuf::from("dir with spaces/log.txt"))] {
+            let mut args = vec![OsString::from("yggdrasil")];
+            args.extend(run_args(config.clone(), LogLevel::Warn, file.clone()));
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert_eq!(cli.log_level.to_string(), "warn");
+            assert_eq!(cli.log_file, file);
+            assert!(matches!(cli.command, Some(Commands::Run {
+                config: Some(path), stdin:false, autoconf:false,
+                admin_listen:None, if_name:None, if_mtu:None,
+            }) if path == config));
+        }
+    }
 }

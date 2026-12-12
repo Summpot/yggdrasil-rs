@@ -1,8 +1,7 @@
 //! Utility functions for yggdrasil command-line tool.
 
-use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use yggdrasil::NodeConfig;
@@ -52,62 +51,6 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{} B", bytes)
     }
-}
-
-/// Get default configuration file path for the platform
-pub fn default_config_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        // Expand %PROGRAMDATA% to avoid literal env var in path
-        if let Some(pd) = std::env::var_os("PROGRAMDATA") {
-            let mut p = PathBuf::from(pd);
-            p.push("Yggdrasil");
-            p.push("yggdrasil.conf");
-            p
-        } else {
-            PathBuf::from(r"C:\ProgramData\Yggdrasil\yggdrasil.conf")
-        }
-    }
-
-    #[cfg(target_os = "freebsd")]
-    {
-        PathBuf::from("/usr/local/etc/yggdrasil.conf")
-    }
-
-    #[cfg(all(unix, not(target_os = "freebsd")))]
-    {
-        PathBuf::from("/etc/yggdrasil.conf")
-    }
-
-    #[cfg(not(any(target_os = "windows", unix)))]
-    {
-        PathBuf::from("yggdrasil.conf")
-    }
-}
-
-/// Ensure configuration file exists, optionally generating it
-pub fn ensure_config_file(path: &Path, generate: bool) -> Result<()> {
-    if path.exists() {
-        return Ok(());
-    }
-
-    if !generate {
-        anyhow::bail!(
-            "Config file not found: {:?}. Use --generate-config to create it.",
-            path
-        );
-    }
-
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create config directory: {:?}", parent))?;
-    }
-
-    let config = NodeConfig::generate();
-    let content = config.to_hjson_with_comments()?;
-    fs::write(path, content)
-        .with_context(|| format!("Failed to write generated config to {:?}", path))?;
-    Ok(())
 }
 
 // Re-implement atty for stdin detection
