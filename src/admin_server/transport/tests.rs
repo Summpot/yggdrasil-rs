@@ -131,8 +131,14 @@ async fn unix_client_and_server_round_trip() {
     std::fs::create_dir(&dir).unwrap();
     let path = dir.join("test.sock");
     let endpoint = format!("unix://{}", path.display());
+    let other = server(&endpoint);
     let server = server(&endpoint);
     server.start().await.unwrap();
+    assert!(matches!(
+        other.start().await,
+        Err(AdminServerError::Io(e)) if e.kind() == io::ErrorKind::AddrInUse
+    ));
+    assert!(!other.is_running());
     let response =
         tokio::task::spawn_blocking(move || AdminClient::new(&endpoint).request("missing", None))
             .await
@@ -141,6 +147,8 @@ async fn unix_client_and_server_round_trip() {
         matches!(response, Err(AdminError::AdminSocket(e)) if e == "Unknown action 'missing', try 'list' for help")
     );
     server.stop().await.unwrap();
+    other.start().await.unwrap();
+    other.stop().await.unwrap();
     std::fs::remove_file(path).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

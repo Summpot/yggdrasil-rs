@@ -185,3 +185,29 @@ async fn listener_priority_preserves_transport_specific_defaults() {
         a.stop();
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_listener_survives_a_competing_bind_and_can_restart() {
+    let dir = std::env::temp_dir().join(format!("ygg-owner-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("peer.sock");
+    let uri = format!("unix://{}", path.display());
+    let first = manager();
+    let second = manager();
+    first.start().await.unwrap();
+    second.start().await.unwrap();
+    first.listen_uri(&uri).await.unwrap();
+    for _ in 0..3 {
+        assert!(matches!(
+            second.listen_uri(&uri).await,
+            Err(LinkError::Io(e)) if e.kind() == std::io::ErrorKind::AddrInUse
+        ));
+        assert!(first.stop_listener(&uri));
+        first.listen_uri(&uri).await.unwrap();
+    }
+    first.stop();
+    second.stop();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}

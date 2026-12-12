@@ -15,7 +15,8 @@ use crate::link::{Link, LinkConfig, LinkError, LinkInfo};
 /// Bind a filesystem socket in a directory controlled by the caller.
 ///
 /// Peer listeners and admin sockets may reclaim a socket left by an earlier
-/// run. Never intentionally unlink a different kind of directory entry.
+/// run. Probe non-blockingly before reclaiming a stale stream socket. The
+/// caller must still control the directory during the final check and unlink.
 pub fn bind_listener(path: &Path) -> std::io::Result<UnixListener> {
     use std::fs;
     use std::io::{Error, ErrorKind};
@@ -25,7 +26,7 @@ pub fn bind_listener(path: &Path) -> std::io::Result<UnixListener> {
         fs::create_dir_all(parent)?;
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() => fs::remove_file(path)?,
+        Ok(meta) if meta.file_type().is_socket() => reclaim_stale_socket(path, &meta)?,
         Ok(_) => {
             return Err(Error::new(
                 ErrorKind::AlreadyExists,
@@ -36,6 +37,31 @@ pub fn bind_listener(path: &Path) -> std::io::Result<UnixListener> {
         Err(e) => return Err(e),
     }
     UnixListener::bind(path)
+}
+
+fn reclaim_stale_socket(path: &Path, original: &std::fs::Metadata) -> std::io::Result<()> {
+    use socket2::{Domain, SockAddr, Socket, Type};
+    use std::fs;
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+    probe.set_nonblocking(true)?;
+    let in_use = || Error::new(ErrorKind::AddrInUse, "Unix socket is in use");
+    match probe.connect(&SockAddr::unix(path)?) {
+        Ok(()) => return Err(in_use()),
+        Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+        Err(e) => return Err(e),
+    }
+    // A concurrent startup may have replaced the stale directory entry.
+    let current = fs::symlink_metadata(path)?;
+    if !current.file_type().is_socket()
+        || current.dev() != original.dev()
+        || current.ino() != original.ino()
+    {
+        return Err(in_use());
+    }
+    fs::remove_file(path)
 }
 
 /// A Unix socket link (only available on Unix platforms).
@@ -112,6 +138,24 @@ mod listener_tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn a_datagram_socket_is_not_a_stale_stream() {
+        use std::os::unix::net::UnixDatagram;
+        let dir = std::env::temp_dir().join(format!("ygg-dgram-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("other.sock");
+        let server = UnixDatagram::bind(&path).unwrap();
+        assert!(bind_listener(&path).is_err());
+        let client = UnixDatagram::unbound().unwrap();
+        assert_eq!(client.send_to(b"alive", &path).unwrap(), 5);
+        server.set_nonblocking(true).unwrap();
+        let mut buf = [0; 5];
+        assert_eq!(server.recv(&mut buf).unwrap(), 5);
+        assert_eq!(&buf, b"alive");
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn reclaims_sockets_but_preserves_other_directory_entries() {
