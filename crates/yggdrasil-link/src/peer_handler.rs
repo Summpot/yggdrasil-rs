@@ -140,8 +140,8 @@ where
         let mut reader = BufReader::new(reader);
         let mut writer = BufWriter::new(writer);
 
-        let remote_key = self.remote_key.clone();
-        let event_tx = self.event_tx.clone();
+        let remote_key = self.remote_key;
+        let event_tx = self.event_tx;
         let mut outgoing_rx = self.outgoing_rx;
         let private_key = self.private_key;
         let public_key = self.public_key;
@@ -154,115 +154,71 @@ where
         let mut keep_alive = interval(self.keep_alive_interval);
         keep_alive.reset(); // Reset to avoid immediate tick
 
-        loop {
-            tokio::select! {
-                // Read incoming packets
-                result = read_frame(&mut reader) => {
-                    match result {
-                        Ok(packet) => {
-                            trace!(
-                                packet_type = ?packet.packet_type,
-                                payload_len = packet.payload.len(),
-                                "Received packet from peer"
-                            );
-
-                            if let Some(metrics) = &self.metrics {
-                                metrics.rx.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-                            }
-
-                            if let Err(e) = handle_packet(
-                                &packet,
-                                &remote_key,
-                                &private_key,
-                                &public_key,
-                                peer_port,
-                                &event_tx,
-                                &mut writer,
-                                &mut last_sig_req_time,
-                            ).await {
-                                debug!(error = %e, "Failed to handle packet");
-                            }
+        let error = 'connection: loop {
+            // A partially consumed varint or frame body belongs to this read.
+            // Sending a packet or a keepalive must not discard its progress.
+            let frame = read_frame(&mut reader);
+            tokio::pin!(frame);
+            let packet = loop {
+                tokio::select! {
+                    incoming = &mut frame => match incoming {
+                        Ok(packet) => break packet,
+                        Err(e) => break 'connection format!("{e:?}"),
+                    },
+                    Some(outgoing) = outgoing_rx.recv() => {
+                        if let Some(metrics) = &self.metrics {
+                            metrics.tx.fetch_add(outgoing.payload.len() as u64, Ordering::Relaxed);
                         }
-                        Err(e) => {
-                            debug!(error = ?e, "Failed to read frame, connection closing");
-                            let _ = event_tx.send(PeerEvent::Disconnected {
-                                key: remote_key,
-                                peer_port,
-                                error: Some(format!("{:?}", e)),
-                            });
-                            break;
+                        if outgoing.packet_type == WirePacketType::ProtoSigReq {
+                            last_sig_req_time = Some(Instant::now());
+                        }
+                        if let Err(e) = write_frame_with_payload(&mut writer, outgoing.packet_type, &outgoing.payload).await {
+                            break 'connection format!("{e:?}");
+                        }
+                        if let Err(e) = flush_writer(&mut writer).await {
+                            break 'connection format!("flush error: {e:?}");
+                        }
+                    }
+                    _ = keep_alive.tick() => {
+                        trace!("Sending keep-alive");
+                        if let Err(e) = write_frame_with_payload(&mut writer, WirePacketType::KeepAlive, &[]).await {
+                            debug!(error = ?e, "Failed to send keep-alive");
+                            return Ok(());
+                        }
+                        if let Err(e) = flush_writer(&mut writer).await {
+                            debug!(error = ?e, "Failed to flush writer");
                         }
                     }
                 }
-
-                // Send outgoing packets
-                Some(packet) = outgoing_rx.recv() => {
-                    debug!(
-                        remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                        packet_type = ?packet.packet_type,
-                        payload_len = packet.payload.len(),
-                        "Received outgoing packet from channel, writing to peer"
-                    );
-
-                    if let Some(metrics) = &self.metrics {
-                        metrics.tx.fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
-                    }
-
-                    if packet.packet_type == WirePacketType::ProtoSigReq {
-                        last_sig_req_time = Some(Instant::now());
-                    }
-
-                    if let Err(e) = write_frame_with_payload(&mut writer, packet.packet_type, &packet.payload).await {
-                        debug!(
-                            remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                            error = ?e,
-                            packet_type = ?packet.packet_type,
-                            "Failed to write frame"
-                        );
-                        let _ = event_tx.send(PeerEvent::Disconnected {
-                            key: remote_key,
-                            peer_port,
-                            error: Some(format!("{:?}", e)),
-                        });
-                        break;
-                    }
-                    
-                    if let Err(e) = flush_writer(&mut writer).await {
-                        debug!(
-                            remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                            error = ?e,
-                            packet_type = ?packet.packet_type,
-                            "Failed to flush writer - disconnecting peer"
-                        );
-                        let _ = event_tx.send(PeerEvent::Disconnected {
-                            key: remote_key,
-                                peer_port,
-                            error: Some(format!("flush error: {:?}", e)),
-                        });
-                        break;
-                    }
-                    
-                    debug!(
-                        remote = %hex::encode(&remote_key.as_bytes()[..8]),
-                        packet_type = ?packet.packet_type,
-                        "Packet written and flushed successfully"
-                    );
-                }
-
-                // Send keep-alive periodically
-                _ = keep_alive.tick() => {
-                    trace!("Sending keep-alive");
-                    if let Err(e) = write_frame_with_payload(&mut writer, WirePacketType::KeepAlive, &[]).await {
-                        debug!(error = ?e, "Failed to send keep-alive");
-                        break;
-                    }
-                    if let Err(e) = flush_writer(&mut writer).await {
-                        debug!(error = ?e, "Failed to flush writer");
-                    }
-                }
+            };
+            trace!(packet_type = ?packet.packet_type, payload_len = packet.payload.len(), "Received packet from peer");
+            if let Some(metrics) = &self.metrics {
+                metrics
+                    .rx
+                    .fetch_add(packet.payload.len() as u64, Ordering::Relaxed);
             }
-        }
+            if let Err(e) = handle_packet(
+                &packet,
+                &remote_key,
+                &private_key,
+                &public_key,
+                peer_port,
+                &event_tx,
+                &mut writer,
+                &mut last_sig_req_time,
+            )
+            .await
+            {
+                debug!(error = %e, "Failed to handle packet");
+            }
+        };
 
+        debug!(%error, peer_port, "Peer connection closing");
+        let _ = event_tx.send(PeerEvent::Disconnected {
+            key: remote_key,
+            peer_port,
+            error: Some(error),
+        });
         Ok(())
     }
 }
