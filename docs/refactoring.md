@@ -214,9 +214,68 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   outbound attempts were still open after 36 s before. All ten closed
   at about 30 s and the six configured peers retried at about 32 s.
   Directly managed library streams keep their own deadlines.
-- [ ] Review diagnostics, source interfaces and transport handling.
+- [x] Omit credentials from link, multicast and admin Debug formatting.
+  Keep the wire URI, authentication bytes and request echo. For Linux
+  and Android, use the same device binding checks for SOCKS and QUIC.
+  A missing device previously contacted a proxy and connected over QUIC
+  on Linux. Reject names the kernel would truncate or treat as an unbind.
+  Windows and other platforms retain the existing no-op for this option.
+- [x] Separate proxy negotiation, destination encoding and response parsing.
+  Check method rejection, authentication failure and coalesced tunnel data.
+  All ten direct transport / password combinations passed on a private
+  Linux eth0. With a proxy on lo, 24 combinations returned 288/288 echoes.
+  Use `--interface-peer` for private eth0 in the Linux mesh check.
+- [x] Coalesce repeated multicast dials by key and scoped socket address.
+  A stalled TLS connection previously allowed duplicate attempts.
+  The retry and independent-address regression passed 40 times per OS.
+  Both live multicast checks passed on Linux. Distinct advertisements
+  remain unbounded. A general resource limit requires a policy decision.
 - [ ] Review remaining lint diagnostics and high-risk runtime changes.
 - [ ] Recheck workspace, CLI, platform-specific coverage and public API.
+
+## Two independent changes
+
+These are historical edits and a static review of the current change paths.
+The tests below measure fault detection. They do not measure future edit time.
+
+- RTT tracking in `2e117f9` touched eight files. The live path updated a
+  metric in `main.rs` using the remote port. Today the link protocol times
+  the reply, `peer_handler.rs` records it on that stream and `metrics.rs`
+  stores microseconds. The daemon no longer looks up a connection to write
+  this sample. The router still validates the challenge and smooths its own
+  latency in `router/control.rs` and `peer.rs`. Changing the admin units or
+  field names also involves `links/snapshot.rs`, `admin_server/peers.rs`,
+  the peer response schema and CLI, subject to compatibility review.
+- TUN routes in `6e7ba60` touched seven files, including manifests and the
+  lockfile. Its `main.rs` edits were log settings unrelated to adding a
+  route. At the baseline, device and route state could change separately.
+  The adapter in `yggdrasil-tun/src/tun.rs` now publishes the owned route
+  with the device. The address crate owns the network prefix. Changing
+  route ownership leaves peer handling and daemon assembly alone.
+
+Neither of these local rules requires a shared source edit. New dependencies
+can still contend on `Cargo.toml` and `Cargo.lock`. New configuration fields
+touch the config schema and the appropriate consumer. Cross-component startup
+order still belongs to `src/daemon.rs`.
+
+The Debian experiment used a temporary archive of `299b256` and a separate
+build directory. Each step ran the following checks offline with one test thread.
+
+```sh
+cargo test --locked -p yggdrasil-link --test admission --test duplex --no-fail-fast
+cargo test --locked -p yggdrasil-tun --lib
+cargo test --locked -p yggdrasil-routing --lib
+```
+
+| Injected fault | Link | TUN | Routing |
+| --- | --- | --- | --- |
+| None, both before and after | 14/14 | 4/4 | 26/26 |
+| Store zero for the live RTT | 13/14 | 4/4 | 26/26 |
+| Claim an already installed route | 14/14 | 3/4 | 26/26 |
+
+Only the stream measurement and route ownership tests failed for their
+respective faults. These unit and duplex tests require no host route changes.
+Use the isolated mesh check below for real route creation and teardown.
 
 ## Routing checkpoint
 
