@@ -196,3 +196,47 @@ async fn direct_tls_dial_accepts_binary_passwords_without_a_uri_roundtrip() {
     a.stop();
     b.stop();
 }
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn missing_source_device_never_contacts_the_proxy() {
+    use tokio::net::TcpListener;
+    let (links, _rx) = Links::new(PrivateKey::generate());
+    links.start().await.unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    for scheme in ["socks", "sockstls"] {
+        let uri = format!(
+            "{scheme}://{}/test.invalid:1",
+            listener.local_addr().unwrap()
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = links.connect_uri(&uri, "not/a/device", LinkType::Persistent, 0, &[]) =>
+                    assert!(matches!(result, Err(LinkError::Io(_))), "{scheme} returned {result:?}"),
+                _ = listener.accept() => panic!("{scheme} opened an unbound socket"),
+            }
+        }).await.unwrap();
+    }
+    links.stop();
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[tokio::test]
+async fn missing_source_device_never_opens_a_quic_connection() {
+    let (listener, _rx) = Links::new(PrivateKey::generate());
+    let listener = Arc::new(listener);
+    let (dialer, _rx) = Links::new(PrivateKey::generate());
+    listener.start().await.unwrap();
+    dialer.start().await.unwrap();
+    let port = listener.listen_uri("quic://127.0.0.1:0").await.unwrap();
+    let uri = format!("quic://127.0.0.1:{port}");
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        dialer.connect_uri(&uri, "not/a/device", LinkType::Persistent, 0, &[]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result, Err(LinkError::Io(_))), "{result:?}");
+    listener.stop();
+    dialer.stop();
+}

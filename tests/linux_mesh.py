@@ -114,7 +114,10 @@ def test_pair(options):
             if password:
                 uri += "?password=" + password
             left.start(stack, Listen=[uri])
-            right.start(stack, Peers=[uri])
+            if options.interface_peer:
+                right.start(stack, InterfacePeers={"eth0": [uri]})
+            else:
+                right.start(stack, Peers=[uri])
 
         wait_for("Peering", lambda: left.peered(right) and right.peered(left), timeout=35)
         left.check(right)
@@ -132,7 +135,11 @@ if __name__ == "__main__":
     parser.add_argument("--transport", default="tcp",
                         choices=["tcp", "tls", "ws", "wss", "quic", "unix", "multicast"])
     parser.add_argument("--no-password", action="store_true", help="Omit the peering password")
+    parser.add_argument("--interface-peer", action="store_true",
+                        help="Dial the peer through InterfacePeers on the private eth0 device")
     args = parser.parse_args()
+    if args.interface_peer and args.transport in ("multicast", "unix"):
+        parser.error("--interface-peer requires an outbound network transport")
     if os.geteuid() != 0:
         os.execvp("unshare", ["unshare", "--user", "--map-root-user", "--net", "--mount",
                              "--pid", "--fork", "--mount-proc", "--kill-child",

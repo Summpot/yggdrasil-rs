@@ -4,6 +4,7 @@
 
 mod framed;
 pub mod handshake;
+mod interface;
 pub mod link;
 pub mod links;
 mod metrics;

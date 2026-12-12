@@ -9,11 +9,11 @@ use yggdrasil_multicast::PeerDiscoveredEvent;
 use yggdrasil_types::PublicKey;
 
 use super::admission::{Admission, Peer, background_setup};
-use super::interface::dial_tcp_on;
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
-use crate::quic::create_client_endpoint;
-use crate::socks::{parse_socks_url, socks5_dial};
+use crate::interface::dial_tcp_on;
+use crate::quic::create_client_endpoint_on;
+use crate::socks::{parse_socks_url, socks5_dial_on};
 use crate::stream::QuicBiStream;
 use crate::tls::create_insecure_client_config;
 use crate::websocket::connect_ygg_websocket;
@@ -123,7 +123,7 @@ impl Admission<'_> {
         match protocol {
             "tcp" | "tls" | "socks" | "sockstls" => {
                 let (tcp, remote, local) = if matches!(protocol, "socks" | "sockstls") {
-                    dial_proxy(endpoint).await?
+                    dial_proxy(endpoint, sintf).await?
                 } else {
                     dial_tcp_on(endpoint.resolve().await?, sintf).await?
                 };
@@ -149,7 +149,8 @@ impl Admission<'_> {
                 }
             }
             "quic" => {
-                let (stream, remote, local) = dial_quic(endpoint.resolve().await?, sni).await?;
+                let (stream, remote, local) =
+                    dial_quic(endpoint.resolve().await?, sintf, sni).await?;
                 self.establish(stream, peer(remote, local)).await
             }
             #[cfg(unix)]
@@ -172,9 +173,12 @@ impl Admission<'_> {
     }
 }
 
-async fn dial_proxy(endpoint: &PeerUri) -> Result<(TcpStream, SocketAddr, SocketAddr), LinkError> {
+async fn dial_proxy(
+    endpoint: &PeerUri,
+    sintf: &str,
+) -> Result<(TcpStream, SocketAddr, SocketAddr), LinkError> {
     let target = parse_socks_url(&endpoint.url)?;
-    let stream = socks5_dial(&target).await?;
+    let stream = socks5_dial_on(&target, sintf).await?;
     let remote_addr = stream.peer_addr().unwrap_or(target.proxy);
     let local_addr = stream
         .local_addr()
@@ -184,6 +188,7 @@ async fn dial_proxy(endpoint: &PeerUri) -> Result<(TcpStream, SocketAddr, Socket
 
 async fn dial_quic(
     addr: SocketAddr,
+    sintf: &str,
     sni: Option<&str>,
 ) -> Result<(QuicBiStream, SocketAddr, SocketAddr), LinkError> {
     let bind = if addr.is_ipv6() {
@@ -191,7 +196,7 @@ async fn dial_quic(
     } else {
         SocketAddr::from(([0, 0, 0, 0], 0))
     };
-    let endpoint = create_client_endpoint(bind)?;
+    let endpoint = create_client_endpoint_on(bind, sintf)?;
     let server_name = sni.unwrap_or("yggdrasil");
     let conn = endpoint
         .connect(addr, server_name)

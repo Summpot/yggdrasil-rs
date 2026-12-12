@@ -205,7 +205,22 @@ fn quic_transport_config() -> Arc<quinn::TransportConfig> {
 
 /// Create a QUIC endpoint for client connections.
 pub fn create_client_endpoint(bind_addr: SocketAddr) -> Result<Endpoint, LinkError> {
-    let mut endpoint = Endpoint::client(bind_addr)?;
+    create_client_endpoint_on(bind_addr, "")
+}
+
+pub(crate) fn create_client_endpoint_on(
+    bind_addr: SocketAddr,
+    iface: &str,
+) -> Result<Endpoint, LinkError> {
+    let mut endpoint = match crate::interface::bound_udp(bind_addr, iface)? {
+        Some(socket) => Endpoint::new(
+            quinn::EndpointConfig::default(),
+            None,
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )?,
+        None => Endpoint::client(bind_addr)?,
+    };
 
     // Configure with skip verification for self-signed certs
     let crypto = rustls::ClientConfig::builder()

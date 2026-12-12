@@ -111,13 +111,14 @@ fn split_host_port(value: &str) -> Result<(String, u16), LinkError> {
 
 /// Dial the SOCKS5 proxy and CONNECT to the destination.
 pub async fn socks5_dial(target: &SocksTarget) -> Result<TcpStream, LinkError> {
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        TcpStream::connect(target.proxy),
-    )
-    .await
-    .map_err(|_| LinkError::Timeout)?
-    .map_err(LinkError::Io)?;
+    socks5_dial_on(target, "").await
+}
+
+pub(crate) async fn socks5_dial_on(
+    target: &SocksTarget,
+    iface: &str,
+) -> Result<TcpStream, LinkError> {
+    let mut stream = crate::interface::connect_with_timeout(target.proxy, iface).await?;
     socks5_connect(
         &mut stream,
         &target.dest_host,
