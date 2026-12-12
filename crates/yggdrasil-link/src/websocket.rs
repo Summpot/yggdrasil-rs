@@ -142,9 +142,9 @@ impl Link for WebSocketLink {
                     self.connected.store(false, Ordering::Relaxed);
                     return Err(LinkError::Closed);
                 }
-                Some(Ok(msg)) => {
+                Some(Ok(_)) => {
                     // Ignore text and other message types, yggdrasil only uses binary
-                    tracing::trace!("Ignoring non-binary WebSocket message: {:?}", msg);
+                    tracing::trace!("Ignoring non-binary WebSocket message");
                     continue;
                 }
                 Some(Err(e)) => {

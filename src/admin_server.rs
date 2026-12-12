@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use yggdrasil_link::Links;
+use yggdrasil_link::link::endpoint_for_log;
 
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -428,7 +429,7 @@ impl AdminServer {
                     return Err("links manager not initialised".to_string());
                 }
 
-                tracing::info!(uri = uri, interface = interface, "Adding peer");
+                tracing::info!(uri = %endpoint_for_log(&uri), interface = interface, "Adding peer");
                 Ok(serde_json::json!({}))
             },
         );
@@ -457,7 +458,7 @@ impl AdminServer {
                     return Err("links manager not initialised".to_string());
                 }
 
-                tracing::info!(uri = uri, "Removing peer");
+                tracing::info!(uri = %endpoint_for_log(&uri), "Removing peer");
                 Ok(serde_json::json!({}))
             },
         );

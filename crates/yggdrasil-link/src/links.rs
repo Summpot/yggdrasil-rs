@@ -24,6 +24,7 @@ use tracing::{debug, info, trace, warn};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey};
 
 use crate::LinkError;
+use crate::link::endpoint_for_log;
 use crate::handshake::perform_handshake;
 use crate::peer_handler::{OutgoingPacket, PeerEvent, PeerHandler, create_peer_channels};
 use crate::quic::{create_client_endpoint, create_server_endpoint};
@@ -980,7 +981,7 @@ impl Links {
         let options = match parse_link_uri_options(&uri) {
             Ok(options) => options,
             Err(e) => {
-                warn!(uri = %uri, error = %e, "Invalid persistent peer URI");
+                warn!(uri = %endpoint_for_log(&uri), error = %e, "Invalid persistent peer URI");
                 return;
             }
         };
@@ -1024,13 +1025,13 @@ impl Links {
                     | Err(LinkError::PasswordInvalid)
                     | Err(LinkError::MaxBackoffInvalid)
                     | Err(LinkError::PinnedKeyInvalid) => {
-                        warn!(uri = %uri, "Persistent peer URI rejected, not retrying");
+                        warn!(uri = %endpoint_for_log(&uri), "Persistent peer URI rejected, not retrying");
                         break;
                     }
                     Err(e) => {
                         let msg = e.to_string();
                         if msg.contains("connection to self") {
-                            warn!(uri = %uri, "Persistent peer is this node, not retrying");
+                            warn!(uri = %endpoint_for_log(&uri), "Persistent peer is this node, not retrying");
                             break;
                         }
                         {
@@ -1040,7 +1041,7 @@ impl Links {
                                 state.last_error_time = Some(Instant::now());
                             }
                         }
-                        debug!(uri = %uri, error = %e, "Persistent peer connect failed");
+                        debug!(uri = %endpoint_for_log(&uri), error = %e, "Persistent peer connect failed");
                         tokio::time::sleep(backoff).await;
                         backoff = backoff.saturating_mul(2).min(options.max_backoff);
                     }

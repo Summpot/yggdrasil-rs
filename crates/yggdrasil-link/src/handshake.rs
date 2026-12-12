@@ -125,7 +125,6 @@ impl VersionMetadata {
             minor = self.minor_version,
             priority = self.priority,
             public_key = %hex::encode(self.public_key.as_bytes()),
-            password_len = password.len(),
             "Encoding handshake metadata"
         );
 
@@ -171,7 +170,6 @@ impl VersionMetadata {
         trace!(
             len = buf.len(),
             payload_len = payload_len,
-            data_hex = %hex::encode(&buf),
             "Encoded handshake packet"
         );
 
@@ -183,10 +181,7 @@ impl VersionMetadata {
         reader: &mut R,
         password: &[u8],
     ) -> Result<Self, HandshakeError> {
-        trace!(
-            password_len = password.len(),
-            "Waiting to decode handshake metadata"
-        );
+        trace!("Waiting to decode handshake metadata");
 
         // Read header (4 bytes preamble + 2 bytes length)
         let mut header = [0u8; 6];
@@ -215,7 +210,6 @@ impl VersionMetadata {
 
         trace!(
             payload_len = payload_len,
-            payload_hex = %hex::encode(&payload),
             "Received handshake payload"
         );
 
@@ -271,7 +265,6 @@ impl VersionMetadata {
         if !metadata.public_key.verify(&hash, &signature) {
             trace!(
                 public_key = %hex::encode(metadata.public_key.as_bytes()),
-                hash_hex = %hex::encode(&hash),
                 "Signature verification failed - incorrect password or corrupted data"
             );
             return Err(HandshakeError::IncorrectPassword);
@@ -318,7 +311,6 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     trace!(
         our_public_key = %hex::encode(our_public_key.as_bytes()),
         priority = priority,
-        password_len = password.len(),
         "Starting handshake"
     );
 

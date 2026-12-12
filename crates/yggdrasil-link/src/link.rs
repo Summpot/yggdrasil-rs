@@ -91,3 +91,35 @@ pub enum LinkError {
     #[error("pinned public key is invalid")]
     PinnedKeyInvalid,
 }
+
+/// Diagnostic label for a peering URI. Never log userinfo, paths, options or
+/// malformed input. The original string is still used for identity and admin.
+pub fn endpoint_for_log(uri: &str) -> String {
+    use url::Position::{AfterPort, BeforeHost};
+
+    match url::Url::parse(uri) {
+        Ok(url) if url.has_host() => {
+            format!("{}://{}", url.scheme(), &url[BeforeHost..AfterPort])
+        }
+        Ok(url) => format!("{}://", url.scheme()),
+        Err(_) => "<invalid>".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::endpoint_for_log;
+
+    #[test]
+    fn endpoint_only_includes_scheme_host_and_port() {
+        assert_eq!(
+            endpoint_for_log("socks://user:password@[::1]:8080/peer?password=secret#more"),
+            "socks://[::1]:8080"
+        );
+        assert_eq!(
+            endpoint_for_log("unix:///private/path?password=secret"),
+            "unix://"
+        );
+        assert_eq!(endpoint_for_log("bad input?password=secret"), "<invalid>");
+    }
+}

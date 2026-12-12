@@ -23,6 +23,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use yggdrasil::{AdminServer, Core, MulticastInterfaceState, NodeConfig, VERSION};
 use yggdrasil_config::get_defaults;
+use yggdrasil_link::link::endpoint_for_log;
 use yggdrasil_link::{LinkType, Links, LinksListenerFactory};
 use yggdrasil_multicast::{
     Multicast, MulticastConfig, MulticastInterfaceConfig as MulticastIfaceConfig,
@@ -427,10 +428,10 @@ async fn start_links(
     for uri in &config.listen {
         match links.listen_uri(uri).await {
             Ok(port) => {
-                tracing::info!(uri = %uri, port, "Listener started");
+                tracing::info!(uri = %endpoint_for_log(uri), port, "Listener started");
             }
             Err(e) => {
-                tracing::warn!(uri = %uri, error = %e, "Failed to start listener");
+                tracing::warn!(uri = %endpoint_for_log(uri), error = %e, "Failed to start listener");
             }
         }
     }
@@ -856,7 +857,6 @@ async fn tun_read_loop(
                     dst = %dst_addr,
                     next_header = next_header,
                     hop_limit = hop_limit,
-                    data_hex = %hex::encode(&packet[..std::cmp::min(n, 80)]),
                     "Received IPv6 packet from TUN"
                 );
 

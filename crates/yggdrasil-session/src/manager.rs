@@ -230,9 +230,7 @@ impl SessionManager {
             let info_read = session.read();
             tracing::debug!(
                 from = %hex::encode(&pub_key.as_bytes()[..8]),
-                recv_shared = %hex::encode(info_read.recv_shared.as_bytes()),
                 recv_nonce = info_read.recv_nonce,
-                next_recv_shared = %hex::encode(info_read.next_recv_shared.as_bytes()),
                 next_recv_nonce = info_read.next_recv_nonce,
                 msg_len = msg.len(),
                 "Session: Found existing session, attempting to decrypt traffic"
@@ -292,7 +290,6 @@ impl SessionManager {
             tracing::debug!(
                 dest = %hex::encode(&to_key.as_bytes()[..8]),
                 msg_len = msg.len(),
-                send_shared = %hex::encode(info.send_shared.as_bytes()),
                 send_nonce = info.send_nonce,
                 "Session: Encrypting traffic with existing session"
             );
