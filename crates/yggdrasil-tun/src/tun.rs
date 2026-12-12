@@ -142,11 +142,8 @@ impl TunAdapter {
             return Err(TunError::AlreadyStarted);
         }
 
-        // Ensure wintun.dll is available on Windows
         #[cfg(windows)]
-        {
-            crate::wintun_dll::ensure_wintun_dll()?;
-        }
+        let driver = crate::wintun_dll::ensure_wintun_dll()?;
 
         // Convert our Address to Ipv6Addr
         let addr_bytes = self.address.as_bytes();
@@ -182,13 +179,17 @@ impl TunAdapter {
         #[cfg(windows)]
         {
             builder = builder.with(|opt| {
-                opt.ring_capacity(8 * 1024 * 1024); // 8MB ring buffer
+                opt.wintun_file(driver.path.clone())
+                    .ring_capacity(8 * 1024 * 1024); // 8MB ring buffer
             });
         }
 
         let device = builder
             .build_async()
             .map_err(|e| TunError::Device(e.to_string()))?;
+
+        #[cfg(windows)]
+        drop(driver);
 
         let if_name = device.name().map_err(TunError::Io)?;
         let if_index = device.if_index().map_err(TunError::Io)?;

@@ -15,5 +15,8 @@ thiserror.workspace = true
 tun-rs.workspace = true
 net-route.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }
