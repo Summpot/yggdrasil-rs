@@ -169,3 +169,44 @@ fn promotion_preserves_advertised_keys_and_derives_secrets_before_returning() {
     assert!(std::sync::Arc::ptr_eq(&again, &session));
     assert!(buffer.is_none());
 }
+
+#[test]
+fn rejected_first_update_preserves_pending_data_for_a_valid_handshake() {
+    use yggdrasil_session::SessionAck;
+    let a = PrivateKey::generate();
+    let b = PrivateKey::generate();
+    let (alice, bob) = (a.public_key(), b.public_key());
+    let sender = SessionManager::new(a);
+    let receiver = SessionManager::new(b);
+    let WriteResult::NeedInit { init, .. } = sender.write_to(bob, vec![7]) else {
+        panic!()
+    };
+    let WriteResult::NeedInit {
+        init: mut remote, ..
+    } = receiver.write_to(alice, vec![8])
+    else {
+        panic!()
+    };
+    let valid = receiver.encrypt_init(&alice, &remote).unwrap();
+    remote.seq = 0; // never a strictly newer sequence
+    for frame in [
+        receiver.encrypt_init(&alice, &remote).unwrap(),
+        receiver
+            .encrypt_ack(&alice, &SessionAck::new(remote))
+            .unwrap(),
+    ] {
+        assert!(matches!(
+            sender.handle_data(&bob, &frame),
+            HandleResult::Ignored
+        ));
+        assert!(sender.get_session(&bob).is_none());
+    }
+    let HandleResult::SendAck { buffered_data, .. } = sender.handle_data(&bob, &valid) else {
+        panic!()
+    };
+    assert_eq!(buffered_data, Some(vec![7]));
+    assert_eq!(
+        sender.get_session(&bob).unwrap().read().recv_pub,
+        init.current
+    );
+}

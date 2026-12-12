@@ -133,12 +133,17 @@ impl SessionManager {
         None
     }
 
-    fn with_session_for_init<T>(
+    fn with_session_for_init(
         &self,
         key: &PublicKey,
         init: &SessionInit,
-        mut update: impl FnMut(&mut SessionInfo, Option<SessionBuffer>) -> T,
-    ) -> T {
+        mut update: impl FnMut(&mut SessionInfo, Option<SessionBuffer>) -> HandleResult,
+    ) -> HandleResult {
+        // Zero cannot advance any unsigned sequence. Reject before taking a
+        // pending message or installing a session with a wrapped predecessor.
+        if init.seq == 0 {
+            return HandleResult::Ignored;
+        }
         loop {
             if let Some(result) = self.with_active(key, |info| update(info, None)) {
                 return result;
