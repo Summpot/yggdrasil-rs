@@ -1,8 +1,7 @@
 //! IPv6 address derivation for the Yggdrasil network.
 //!
 //! This crate provides types and functions for working with Yggdrasil IPv6 addresses
-//! and subnets. Addresses are derived from Ed25519 public keys using a specific
-//! algorithm that creates a unique mapping.
+//! and subnets. They encode a prefix of the Ed25519 public key.
 //!
 //! # Address Format
 //!
@@ -15,7 +14,7 @@
 //!
 //! Subnets use the same format but set the last bit of the prefix to 1 (`0x03`).
 
-use yggdrasil_types::PublicKey;
+use yggdrasil_types::{PublicKey, sizes::PUBLIC_KEY_SIZE};
 
 /// The address prefix used by Yggdrasil.
 /// The current implementation uses `0x02` for addresses.
@@ -55,39 +54,24 @@ impl Address {
     /// Get the partial public key that can be reconstructed from this address.
     /// This is used for key lookup in the routing protocol.
     pub fn get_key(&self) -> PublicKey {
-        let mut key = [0u8; 32];
-        let prefix = ADDRESS_PREFIX;
-        let ones = self.0[prefix.len()] as usize;
-
-        // Set the leading 1 bits
-        for idx in 0..ones {
-            key[idx / 8] |= 0x80 >> (idx % 8);
-        }
-
-        let key_offset = ones + 1;
-        let addr_offset = 8 * prefix.len() + 8;
-
-        for idx in addr_offset..(8 * 16) {
-            let byte_idx = idx / 8;
-            let bit_pos = idx % 8;
-            let bits = self.0[byte_idx] & (0x80 >> bit_pos);
-            let bits = bits << bit_pos;
-
-            let key_idx = key_offset + (idx - addr_offset);
-            let key_byte_idx = key_idx / 8;
-            if key_byte_idx >= 32 {
-                break;
+        // Unknown low bits are ones. Restore the leading zeroes and leave
+        // the first one (the omitted delimiter) in place.
+        let mut key = [0xff; PUBLIC_KEY_SIZE];
+        let leading = usize::from(self.0[1]);
+        key[..leading / 8].fill(0);
+        key[leading / 8] >>= leading % 8;
+        let start = leading + 1;
+        for (i, &byte) in self.0[2..].iter().enumerate() {
+            for bit in 0..8 {
+                let index = start + 8 * i + bit;
+                if index >= key.len() * 8 {
+                    return PublicKey::from(key);
+                }
+                if byte & (0x80 >> bit) != 0 {
+                    key[index / 8] &= !(0x80 >> (index % 8));
+                }
             }
-            let key_bit_pos = key_idx % 8;
-            let bits = bits >> key_bit_pos;
-            key[key_byte_idx] |= bits;
         }
-
-        // Invert the key (original key was inverted for address generation)
-        for byte in &mut key {
-            *byte = !*byte;
-        }
-
         PublicKey::from(key)
     }
 
@@ -155,65 +139,35 @@ impl std::fmt::Display for Subnet {
     }
 }
 
-/// Derive an IPv6 address from an Ed25519 public key.
-///
-/// The address generation algorithm:
-/// 1. Invert all bits of the public key
-/// 2. Count leading 1 bits in the inverted key
-/// 3. Build address: prefix + leading_ones_count + remaining_bits
-///
-/// Returns `None` if the key length is invalid.
+/// Derive the node address from a fixed-size public key. Partial keys
+/// reconstructed by the router are valid input here as well.
 pub fn addr_for_key(public_key: &PublicKey) -> Option<Address> {
-    let key_bytes = public_key.as_bytes();
-    if key_bytes.len() != 32 {
-        return None;
-    }
+    let key = public_key.as_bytes();
+    let mut addr = [0; 16];
+    addr[0] = ADDRESS_PREFIX[0];
+    // Leading ones in the inverted key are leading zeroes in the input.
+    let Some(first) = key.iter().position(|&b| b != 0) else {
+        // The one-byte count wraps for an all-zero key. Preserve the
+        // original release and Go encoding even with overflow checks on.
+        return Some(Address(addr));
+    };
+    let leading = first * 8 + key[first].leading_zeros() as usize;
+    addr[1] = leading as u8;
+    let start = leading + 1;
+    let tail = &key[start / 8..];
+    let shift = start % 8;
 
-    // Invert the key
-    let mut buf = [0u8; 32];
-    for (i, &b) in key_bytes.iter().enumerate() {
-        buf[i] = !b;
-    }
-
-    let mut addr = [0u8; 16];
-    let mut temp = Vec::with_capacity(32);
-    let mut done = false;
-    let mut ones: u8 = 0;
-    let mut bits: u8 = 0;
-    let mut n_bits = 0;
-
-    // Process each bit of the inverted key
-    for idx in 0..(8 * 32) {
-        let byte_idx = idx / 8;
-        let bit_pos = idx % 8;
-        let bit = (buf[byte_idx] & (0x80 >> bit_pos)) >> (7 - bit_pos);
-
-        if !done && bit != 0 {
-            ones += 1;
-            continue;
+    // Only complete bytes after the delimiter are retained. An incomplete
+    // final byte is discarded, and the rest of the address stays zero.
+    if shift == 0 {
+        for (out, byte) in addr[2..].iter_mut().zip(tail) {
+            *out = !byte;
         }
-        if !done && bit == 0 {
-            done = true;
-            continue;
-        }
-
-        bits = (bits << 1) | bit;
-        n_bits += 1;
-        if n_bits == 8 {
-            n_bits = 0;
-            temp.push(bits);
-            bits = 0;
+    } else {
+        for (out, pair) in addr[2..].iter_mut().zip(tail.windows(2)) {
+            *out = !((pair[0] << shift) | (pair[1] >> (8 - shift)));
         }
     }
-
-    // Build the address
-    let prefix = ADDRESS_PREFIX;
-    addr[..prefix.len()].copy_from_slice(&prefix);
-    addr[prefix.len()] = ones;
-    let remaining = &mut addr[prefix.len() + 1..];
-    let copy_len = remaining.len().min(temp.len());
-    remaining[..copy_len].copy_from_slice(&temp[..copy_len]);
-
     Some(Address(addr))
 }
 
@@ -221,8 +175,6 @@ pub fn addr_for_key(public_key: &PublicKey) -> Option<Address> {
 ///
 /// The subnet is derived the same way as the address, but with the last bit
 /// of the prefix set to 1 to indicate it's a subnet rather than an address.
-///
-/// Returns `None` if the key length is invalid.
 pub fn subnet_for_key(public_key: &PublicKey) -> Option<Subnet> {
     let addr = addr_for_key(public_key)?;
 
@@ -273,9 +225,7 @@ mod tests {
         // that it generates the same address
         let addr2 = addr_for_key(&recovered).unwrap();
 
-        // The addresses should match for valid keys
-        // Note: Due to the nature of the algorithm, this may not always
-        // produce exactly the same address, but for most keys it should
+        assert_eq!(addr, addr2);
     }
 
     #[test]
@@ -288,7 +238,7 @@ mod tests {
 
         // Verify the subnet generation works
         let subnet2 = subnet_for_key(&recovered);
-        // The subnet should be derivable from the recovered key
+        assert_eq!(subnet2, Some(subnet));
     }
 
     #[test]
@@ -313,5 +263,34 @@ mod tests {
 
         // Should be in CIDR notation
         assert!(display.ends_with("/64"));
+    }
+    #[test]
+    fn every_leading_bit_count_round_trips_the_retained_prefix() {
+        // Fill the suffix with a non-uniform pattern to expose bit shifts.
+        for leading in 0..256 {
+            let mut bytes = [0x5a; 32];
+            bytes[..leading / 8].fill(0);
+            let shift = leading % 8;
+            bytes[leading / 8] = 0xd3 >> shift;
+            let key = PublicKey::from(bytes);
+            let address = addr_for_key(&key).unwrap();
+            assert_eq!(usize::from(address.0[1]), leading);
+            assert_eq!(addr_for_key(&address.get_key()), Some(address));
+            let subnet = subnet_for_key(&key).unwrap();
+            assert_eq!(&subnet.0[1..], &address.0[1..8]);
+            assert_eq!(subnet_for_key(&subnet.get_key()), Some(subnet));
+        }
+    }
+
+    #[test]
+    fn incomplete_final_byte_stays_zero_and_empty_key_keeps_release_encoding() {
+        let mut key = [0; 32];
+        key[31] = 0x80;
+        let mut expected = [0; 16];
+        expected[0] = 2;
+        expected[1] = 248;
+        assert_eq!(addr_for_key(&key.into()).unwrap().0, expected);
+        expected[1] = 0;
+        assert_eq!(addr_for_key(&PublicKey::default()).unwrap().0, expected);
     }
 }
