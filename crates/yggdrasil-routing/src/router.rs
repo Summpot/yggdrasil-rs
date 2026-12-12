@@ -15,6 +15,9 @@ use crate::types::RouterInfo;
 
 mod announcements;
 mod control;
+#[cfg(test)]
+mod lookup_tests;
+mod tree;
 
 /// The main router struct.
 pub struct Router {
@@ -141,59 +144,6 @@ impl Router {
         self.pathfinder.mark_broken(dest);
     }
 
-    /// Get the ancestry path to the root for a key.
-    pub fn get_ancestry(&self, key: &PublicKey) -> Vec<PublicKey> {
-        let mut ancestry = Vec::new();
-        let mut visited = HashSet::new();
-        let mut current = *key;
-
-        while !visited.contains(&current) {
-            if let Some(info) = self.infos.get(&current) {
-                visited.insert(current);
-                ancestry.push(current);
-                if current == info.parent {
-                    break; // Reached root
-                }
-                current = info.parent;
-            } else {
-                break;
-            }
-        }
-
-        ancestry.reverse(); // Root first
-        ancestry
-    }
-
-    /// Get the root and path for a destination.
-    ///
-    /// A failed walk (loop or incomplete ancestry) returns `(dest, empty path)`,
-    /// matching ironwood. Coordinates from a failed walk are not comparable.
-    pub fn get_root_and_path(&self, dest: &PublicKey) -> (PublicKey, Vec<PeerPort>) {
-        let mut ports = Vec::new();
-        let mut visited = HashSet::new();
-        let mut next = *dest;
-
-        loop {
-            if visited.contains(&next) {
-                return (*dest, Vec::new());
-            }
-            if let Some(info) = self.infos.get(&next) {
-                visited.insert(next);
-                if next == info.parent {
-                    // Reached a root; do not append the self port.
-                    break;
-                }
-                ports.push(info.sig_res.port);
-                next = info.parent;
-            } else {
-                return (*dest, Vec::new());
-            }
-        }
-
-        ports.reverse();
-        (next, ports)
-    }
-
     /// Walk ancestry from `dest` toward the root, recording distance.
     ///
     /// Returns `None` when the walk loops or does not terminate at a
@@ -248,119 +198,6 @@ impl Router {
         }
 
         None
-    }
-
-    /// Calculate tree distance between paths.
-    fn get_dist(&self, dest_path: &[PeerPort], key: &PublicKey) -> u64 {
-        let (root, key_path) = self.get_root_and_path(key);
-        match self.infos.get(&root) {
-            Some(info) if info.parent == root => {}
-            _ => return u64::MAX,
-        }
-        let (self_root, _) = self.get_root_and_path(&self.public_key);
-        if root != self_root {
-            return u64::MAX;
-        }
-
-        let end = dest_path.len().min(key_path.len());
-        let mut dist = (key_path.len() + dest_path.len()) as u64;
-
-        for i in 0..end {
-            if key_path[i] == dest_path[i] {
-                dist -= 2;
-            } else {
-                break;
-            }
-        }
-
-        dist
-    }
-
-    /// Lookup the next hop for a traffic packet.
-    pub fn lookup(&self, path: &[PeerPort], watermark: &mut u64) -> Option<(PublicKey, PeerPort)> {
-        let self_dist = self.get_dist(path, &self.public_key);
-
-        if self_dist >= *watermark {
-            return None;
-        }
-        *watermark = self_dist;
-
-        // First collect loop-free candidates that strictly improve tree distance,
-        // ignoring cost. Then pick the candidate that minimises cost * remaining
-        // distance, matching ironwood 0.5.13+.
-        let mut candidates: Vec<(PublicKey, PeerPort)> = Vec::new();
-        for (key, peers) in self.peers.iter() {
-            if self.get_dist(path, key) < self_dist {
-                for port in peers.keys() {
-                    candidates.push((*key, *port));
-                }
-            }
-        }
-
-        let mut best: Option<(PublicKey, PeerPort)> = None;
-        let mut best_cost = u64::MAX;
-        let mut best_dist = u64::MAX;
-
-        for (key, port) in candidates {
-            let Some(info) = self.peers.get_by_port(port) else {
-                continue;
-            };
-            let dist = self.get_dist(path, &key);
-            let cost = info.cost();
-
-            match best {
-                None => {
-                    best = Some((key, port));
-                    best_cost = cost;
-                    best_dist = dist;
-                }
-                Some((bkey, bport)) => {
-                    if key == bkey {
-                        let bprio = self
-                            .peers
-                            .get_by_port(bport)
-                            .map(|p| p.priority)
-                            .unwrap_or(u8::MAX);
-                        if info.priority < bprio {
-                            best = Some((key, port));
-                            best_cost = cost;
-                            best_dist = dist;
-                        }
-                        continue;
-                    }
-                    let score = cost.saturating_mul(dist);
-                    let best_score = best_cost.saturating_mul(best_dist);
-                    if score < best_score
-                        || (score == best_score && dist < best_dist)
-                        || (score == best_score && dist == best_dist && cost < best_cost)
-                        || (score == best_score
-                            && dist == best_dist
-                            && cost == best_cost
-                            && info.order
-                                < self
-                                    .peers
-                                    .get_by_port(bport)
-                                    .map(|p| p.order)
-                                    .unwrap_or(u64::MAX))
-                    {
-                        best = Some((key, port));
-                        best_cost = cost;
-                        best_dist = dist;
-                    }
-                }
-            }
-        }
-
-        best
-    }
-
-    /// Get a cloned path for the destination if known.
-    pub fn get_path(&self, dest: &PublicKey) -> Option<Vec<PeerPort>> {
-        if self.infos.contains_key(dest) {
-            Some(self.get_root_and_path(dest).1)
-        } else {
-            None
-        }
     }
 
     /// Retrieve a cached path discovered via the pathfinder (if any).
@@ -653,8 +490,14 @@ mod tests {
         let router = Router::new(key, config, callbacks);
 
         // No router infos means the walk cannot terminate at a root.
-        let dist = router.get_dist(&[], &router.public_key);
-        assert_eq!(dist, u64::MAX);
+        assert!(
+            router
+                .walk_to_root(router.public_key, |_, _| unreachable!())
+                .is_none()
+        );
+        let mut mark = u64::MAX;
+        assert_eq!(router.lookup(&[], &mut mark), None);
+        assert_eq!(mark, u64::MAX);
     }
 
     #[test]
