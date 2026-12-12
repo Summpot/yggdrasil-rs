@@ -36,22 +36,25 @@ pub(super) fn attach(
         admin.set_links(Arc::clone(links));
     }
     admin.set_router(routing.router());
-    let routing_admin = Arc::clone(routing);
-    let links_admin = links.cloned();
+    let self_key = *routing.core().public_key();
+    let entries = routing.router();
+    let tree = routing.router();
+    let peers = links.map(Arc::downgrade);
     routing.core().set_debug_sources(
         Arc::new(move || {
-            let router = routing_admin.router();
-            let entries = router.read().routing_entry_count();
+            let count = entries.read().routing_entry_count();
             serde_json::json!({
-                "key": hex::encode(routing_admin.core().public_key().as_bytes()),
-                "routing_entries": entries.to_string(),
+                "key": hex::encode(self_key.as_bytes()),
+                "routing_entries": count.to_string(),
             })
         }),
         Arc::new(move || {
-            links_admin
+            peers
                 .as_ref()
-                .map(|l| {
-                    l.get_links()
+                .and_then(|links| links.upgrade())
+                .map(|links| {
+                    links
+                        .get_links()
                         .into_iter()
                         .filter(|s| s.alive)
                         .map(|s| s.info.remote_key)
@@ -59,20 +62,16 @@ pub(super) fn attach(
                 })
                 .unwrap_or_default()
         }),
-        {
-            let routing_admin = Arc::clone(routing);
-            Arc::new(move || {
-                routing_admin
-                    .router()
-                    .read()
-                    .tree_entries()
-                    .into_iter()
-                    .map(|(k, _, _)| k)
-                    .collect()
-            })
-        },
+        Arc::new(move || {
+            tree.read()
+                .tree_entries()
+                .into_iter()
+                .map(|(k, _, _)| k)
+                .collect()
+        }),
     );
 }
+
 pub(super) fn publish_interfaces(admin: &AdminServer, mc: &Multicast) {
     let ifaces = mc
         .interfaces()

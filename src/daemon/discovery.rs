@@ -1,12 +1,15 @@
 //! Map discovery configuration and dial the peers it finds.
 use std::sync::Arc;
+use tokio::task::JoinSet;
 use yggdrasil::{Core, NodeConfig};
 use yggdrasil_link::{LinkType, Links, LinksListenerFactory};
 use yggdrasil_multicast::{
     Multicast, MulticastConfig, MulticastInterfaceConfig as MulticastIfaceConfig,
+    PeerDiscoveredEvent,
 };
 
 pub(super) async fn start(
+    tasks: &mut JoinSet<()>,
     config: &NodeConfig,
     core: &Arc<Core>,
     links: Option<&Arc<Links>>,
@@ -53,56 +56,45 @@ pub(super) async fn start(
 
     tracing::info!("Multicast module started");
 
-    // Spawn a task to handle discovered peers
-    let links_clone = links.cloned();
-    tokio::spawn(async move {
-        while let Some(event) = peer_rx.recv().await {
-            // Connect to the discovered peer
-            if let Some(ref links) = links_clone {
-                if links.has_active_connection(&event.public_key) {
-                    tracing::trace!(
-                        peer = %hex::encode(&event.public_key.as_bytes()[..8]),
-                        addr = %event.addr,
-                        "Skipping multicast connect, link already active"
-                    );
-                    continue;
+    if let Some(links) = links {
+        let links = Arc::downgrade(links);
+        tasks.spawn(async move {
+            let mut dials = JoinSet::new();
+            loop {
+                let event = tokio::select! {
+                    event = peer_rx.recv() => match event {
+                        Some(event) => event,
+                        None => return,
+                    },
+                    _ = dials.join_next(), if !dials.is_empty() => continue,
+                };
+                let Some(manager) = links.upgrade() else {
+                    return;
+                };
+                if !manager.has_active_connection(&event.public_key) {
+                    dials.spawn(dial(manager, event));
                 }
-
-                let links = Arc::clone(links);
-                let addr = event.addr;
-                let password = event.password.into_bytes();
-                let priority = event.priority;
-
-                tokio::spawn(async move {
-                    match links
-                        .connect(
-                            addr,
-                            "", // No source interface constraint
-                            LinkType::Ephemeral,
-                            priority,
-                            &password,
-                        )
-                        .await
-                    {
-                        Ok(remote_key) => {
-                            tracing::debug!(
-                                peer = %hex::encode(&remote_key.as_bytes()[..8]),
-                                addr = %addr,
-                                "Connected to multicast peer"
-                            );
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                addr = %addr,
-                                error = %e,
-                                "Failed to connect to multicast peer"
-                            );
-                        }
-                    }
-                });
             }
-        }
-    });
-
+        });
+    }
     Some(multicast)
+}
+
+async fn dial(links: Arc<Links>, event: PeerDiscoveredEvent) {
+    let addr = event.addr;
+    match links
+        .connect(
+            addr,
+            "",
+            LinkType::Ephemeral,
+            event.priority,
+            event.password.as_bytes(),
+        )
+        .await
+    {
+        Ok(remote_key) => {
+            tracing::debug!(peer = %hex::encode(&remote_key.as_bytes()[..8]), %addr, "Connected to multicast peer")
+        }
+        Err(error) => tracing::debug!(%addr, %error, "Failed to connect to multicast peer"),
+    }
 }

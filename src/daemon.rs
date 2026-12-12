@@ -2,6 +2,7 @@
 use std::sync::Arc;
 
 use anyhow::Result;
+use tokio::task::JoinSet;
 use yggdrasil::{Core, NodeConfig};
 
 use crate::routing::RoutingRuntime;
@@ -31,17 +32,26 @@ async fn run_until(
 
     let admin = admin::start(&config, &core).await?;
     let routing = Arc::new(RoutingRuntime::new(Arc::clone(&core)));
-    let (links, incoming) = peers::start(&config, Arc::clone(&routing), allowed_keys)
+    let mut tasks = JoinSet::new();
+    let (links, incoming) = peers::start(&mut tasks, &config, Arc::clone(&routing), allowed_keys)
         .await
         .unzip();
     if let Some(admin) = &admin {
         admin::attach(admin, &routing, links.as_ref());
     }
-    let multicast = discovery::start(&config, &core, links.as_ref()).await;
+    let multicast = discovery::start(&mut tasks, &config, &core, links.as_ref()).await;
     if let (Some(admin), Some(mc)) = (&admin, &multicast) {
         admin::publish_interfaces(admin, mc);
     }
-    let tun = tun::start(&config, &core, routing, admin.as_ref(), incoming).await;
+    let tun = tun::start(
+        &mut tasks,
+        &config,
+        &core,
+        routing,
+        admin.as_ref(),
+        incoming,
+    )
+    .await;
 
     let result = shutdown.await;
     tracing::info!("Shutting down gracefully...");
@@ -51,6 +61,9 @@ async fn run_until(
     if let Some(links) = links {
         links.stop();
     }
+    // In particular, stop pending reads before requesting the TUN write
+    // lock for device teardown.
+    tasks.shutdown().await;
     if let Some(tun) = tun {
         if let Err(error) = tun.stop().await {
             tracing::warn!(%error,"Error stopping TUN adapter");
@@ -63,7 +76,7 @@ async fn run_until(
     }
     core.stop().await?;
     tracing::info!("Shutdown complete");
-    Ok(result?)
+    result.map_err(Into::into)
 }
 
 async fn wait_for_shutdown() -> std::io::Result<()> {
@@ -91,43 +104,4 @@ async fn wait_for_shutdown() -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn shutdown_and_signal_errors_both_release_the_admin_port() {
-        for fail in [false, true] {
-            let addr = TcpListener::bind("127.0.0.1:0")
-                .await
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            let config = NodeConfig {
-                admin_listen: format!("tcp://{addr}"),
-                if_name: "none".to_owned(),
-                multicast_interfaces: vec![],
-                listen: vec![],
-                peers: vec![],
-                ..NodeConfig::generate()
-            };
-            let result = run_until(config, async {
-                // Even an immediately ready shutdown must be observed.
-                if fail {
-                    Err(std::io::Error::other("signal setup failed"))
-                } else {
-                    Ok(())
-                }
-            })
-            .await;
-            if fail {
-                assert_eq!(result.unwrap_err().to_string(), "signal setup failed");
-            } else {
-                result.unwrap();
-            }
-            TcpListener::bind(addr)
-                .await
-                .expect("admin server still running");
-        }
-    }
-}
+mod tests;

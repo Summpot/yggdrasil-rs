@@ -2,10 +2,12 @@
 use crate::routing::RoutingRuntime;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use yggdrasil::{AdminServer, Core, NodeConfig};
 use yggdrasil_tun::{TunAdapter, TunConfig};
 
 pub(super) async fn start(
+    tasks: &mut JoinSet<()>,
     config: &NodeConfig,
     core: &Arc<Core>,
     routing: Arc<RoutingRuntime>,
@@ -54,19 +56,10 @@ pub(super) async fn start(
                 admin.set_tun_info(Some(if_name), Some(if_mtu as u64), true);
             }
 
-            // Spawn TUN read loop (outgoing packets)
-            let tun_clone = Arc::clone(&tun);
-            let routing_clone = incoming_rx.as_ref().map(|_| routing);
-            tokio::spawn(async move {
-                tun_read_loop(tun_clone, routing_clone).await;
-            });
-
-            // Spawn TUN write loop (incoming packets from peers)
+            let reader_routing = incoming_rx.as_ref().map(|_| routing);
+            tasks.spawn(tun_read_loop(Arc::clone(&tun), reader_routing));
             if let Some(rx) = incoming_rx {
-                let tun_clone = Arc::clone(&tun);
-                tokio::spawn(async move {
-                    tun_write_loop(tun_clone, rx).await;
-                });
+                tasks.spawn(tun_write_loop(Arc::clone(&tun), rx));
             }
 
             Some(tun)
