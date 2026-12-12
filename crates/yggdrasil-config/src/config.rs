@@ -1,13 +1,15 @@
 //! Main configuration structure.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use yggdrasil_types::{PrivateKey, sizes::PRIVATE_KEY_SIZE};
+use yggdrasil_types::{CryptoError, PrivateKey};
+use zeroize::Zeroizing;
 
 /// Multicast interface configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MulticastInterfaceConfig {
     /// Regular expression to match interface names.
     #[serde(rename = "Regex", default)]
@@ -37,6 +39,18 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+impl fmt::Debug for MulticastInterfaceConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MulticastInterfaceConfig")
+            .field("regex", &self.regex)
+            .field("beacon", &self.beacon)
+            .field("listen", &self.listen)
+            .field("port", &self.port)
+            .field("priority", &self.priority)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for MulticastInterfaceConfig {
     fn default() -> Self {
         Self {
@@ -51,7 +65,7 @@ impl Default for MulticastInterfaceConfig {
 }
 
 /// Main node configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NodeConfig {
     /// Private key in hex format.
     #[serde(
@@ -105,7 +119,11 @@ pub struct NodeConfig {
     ///
     /// When set, session traffic can only be exchanged with nodes that
     /// use the same password. Peering and forwarding are unaffected.
-    #[serde(rename = "GroupPassword", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "GroupPassword",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub group_password: String,
 
     /// Network interface name for TUN adapter.
@@ -131,6 +149,23 @@ pub struct NodeConfig {
     /// Optional nodeinfo.
     #[serde(rename = "NodeInfo", default, skip_serializing_if = "Option::is_none")]
     pub node_info: Option<serde_json::Value>,
+}
+
+// Credentials can appear inside URI paths, query strings and userinfo.
+// Only report counts for these collections. Serialization stays explicit.
+impl fmt::Debug for NodeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeConfig")
+            .field("peers", &self.peers.len())
+            .field("interface_peers", &self.interface_peers.len())
+            .field("listen", &self.listen.len())
+            .field("multicast_interfaces", &self.multicast_interfaces)
+            .field("allowed_public_keys", &self.allowed_public_keys.len())
+            .field("if_name", &self.if_name)
+            .field("if_mtu", &self.if_mtu)
+            .field("node_info_privacy", &self.node_info_privacy)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for NodeConfig {
@@ -363,18 +398,16 @@ impl NodeConfig {
         output.push_str(
             "  # users cannot connect to your machines, choose a strong group password\n",
         );
-        output.push_str(
-            "  # and then configure the same password only with other group members.\n",
-        );
+        output
+            .push_str("  # and then configure the same password only with other group members.\n");
         output.push_str(
             "  # If left empty or not specified, public connectivity will be permitted.\n",
         );
         output.push_str(
             "  # If specified, you WILL NOT be able to reach public services or hosts.\n",
         );
-        output.push_str(
-            "  # This option DOES NOT affect peering connections or traffic routing.\n",
-        );
+        output
+            .push_str("  # This option DOES NOT affect peering connections or traffic routing.\n");
         output.push_str(&format!("  GroupPassword: \"{}\"\n", self.group_password));
 
         // IfName
@@ -450,10 +483,7 @@ impl NodeConfig {
             let key = crate::key_file::load(path)?;
             self.private_key = Some(hex::encode(key.as_bytes()));
         } else if let Some(value) = self.private_key.as_deref().filter(|s| !s.is_empty()) {
-            let bytes = hex::decode(value).map_err(|e| ConfigError::InvalidKey(e.to_string()))?;
-            if bytes.len() != PRIVATE_KEY_SIZE {
-                return Err(ConfigError::InvalidKey("invalid private key length".into()));
-            }
+            decode_inline_key(value, |_| "invalid private key length".into())?;
         } else {
             self.private_key = Some(hex::encode(PrivateKey::generate().as_bytes()));
         }
@@ -462,12 +492,21 @@ impl NodeConfig {
 
     /// Get the private key.
     pub fn get_private_key(&self) -> Result<PrivateKey, ConfigError> {
-        let hex_str = self.private_key.as_ref().ok_or(ConfigError::MissingKey)?;
-
-        let bytes = hex::decode(hex_str).map_err(|e| ConfigError::InvalidKey(e.to_string()))?;
-
-        PrivateKey::from_bytes(&bytes).map_err(|e| ConfigError::InvalidKey(format!("{:?}", e)))
+        let value = self.private_key.as_deref().ok_or(ConfigError::MissingKey)?;
+        decode_inline_key(value, |error| format!("{error:?}"))
     }
+}
+
+// The editable public hex field must be checked on each access. Preserve
+// the shorter parse-time length error and the detailed accessor error.
+fn decode_inline_key(
+    value: &str,
+    describe: impl FnOnce(CryptoError) -> String,
+) -> Result<PrivateKey, ConfigError> {
+    let bytes = Zeroizing::new(
+        hex::decode(value).map_err(|error| ConfigError::InvalidKey(error.to_string()))?,
+    );
+    PrivateKey::from_bytes(&bytes).map_err(|error| ConfigError::InvalidKey(describe(error)))
 }
 
 /// Configuration errors.

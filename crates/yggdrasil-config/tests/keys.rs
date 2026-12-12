@@ -70,3 +70,43 @@ fn key_generation_and_hex_validation_preserve_input_rules() {
         "invalid private key: invalid private key length"
     );
 }
+
+#[test]
+fn debug_hides_credentials_but_explicit_serialization_keeps_them() {
+    let raw = json!({
+        "PrivateKey": KEY, "GroupPassword":"group-secret",
+        "MulticastInterfaces": [{"Password":"multicast-secret"}],
+        "Peers":["socks://user:proxy-secret@localhost:1080/peer:1"],
+        "InterfacePeers":{"eth0":["tls://test:1?password=peer-secret"]},
+        "Listen":["tcp://localhost:0?password=listen-secret"]
+    });
+    let config = NodeConfig::from_json(raw.to_string().as_bytes()).unwrap();
+    let text = format!("{config:?} {:?}", config.multicast_interfaces[0]);
+    let json = config.to_json().unwrap();
+    for secret in [
+        KEY,
+        "group-secret",
+        "multicast-secret",
+        "proxy-secret",
+        "peer-secret",
+        "listen-secret",
+    ] {
+        assert!(!text.contains(secret));
+        assert!(json.contains(secret));
+    }
+}
+
+#[test]
+fn edited_key_errors_keep_the_public_accessor_diagnostics() {
+    let mut config = NodeConfig::generate();
+    config.private_key = Some("01".to_string());
+    assert_eq!(
+        config.get_private_key().unwrap_err().to_string(),
+        "invalid private key: InvalidKeyLength { expected: 64, actual: 1 }"
+    );
+    config.private_key = None;
+    assert_eq!(
+        config.get_private_key().unwrap_err().to_string(),
+        "missing private key"
+    );
+}
