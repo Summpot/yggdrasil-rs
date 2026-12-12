@@ -68,7 +68,7 @@ pub fn handle_service_command(action: ServiceCommand) -> Result<()> {
 
             // Resolve configuration path (default matches yggdrasil-go packaging)
             let config_path = config.unwrap_or_else(default_config_path);
-            ensure_config_file(&config_path, generate_config)?;
+            ensure_config_file(&config_path, generate_config, username.as_deref())?;
 
             let args = run_args(config_path, log_level, log_file);
             let install_ctx = ServiceInstallCtx {
