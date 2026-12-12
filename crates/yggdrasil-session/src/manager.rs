@@ -8,7 +8,7 @@ use parking_lot::RwLock;
 use yggdrasil_crypto::box_crypto::{self, BoxPriv};
 use yggdrasil_types::{PublicKey, SecretKey, WireError};
 
-use crate::{GroupAuth, SESSION_TIMEOUT, SessionBuffer, SessionInfo, SessionInit};
+use crate::{GroupAuth, SESSION_TIMEOUT, SessionBuffer, SessionInfo, SessionInit, SessionType};
 
 /// Snapshot of an active session for introspection.
 #[derive(Debug, Clone)]
@@ -111,25 +111,24 @@ impl SessionManager {
             return HandleResult::Ignored;
         }
 
-        let packet_type = data[0];
+        let packet_type = SessionType::from_byte(data[0]);
         tracing::debug!(
             from = %hex::encode(&from.as_bytes()[..8]),
-            packet_type = packet_type,
+            packet_type = data[0],
             data_len = data.len(),
             packet_name = match packet_type {
-                0 => "Dummy",
-                1 => "Init",
-                2 => "Ack",
-                3 => "Traffic",
-                _ => "Unknown"
+                Some(SessionType::Dummy) => "Dummy",
+                Some(SessionType::Init) => "Init",
+                Some(SessionType::Ack) => "Ack",
+                Some(SessionType::Traffic) => "Traffic",
+                None => "Unknown",
             },
             "Session: Received packet"
         );
 
-        match data[0] {
-            0 => HandleResult::Ignored, // Dummy
-            1 => {
-                // Init
+        match packet_type {
+            None | Some(SessionType::Dummy) => HandleResult::Ignored,
+            Some(SessionType::Init) => {
                 if let Some(init) =
                     SessionInit::decrypt(&self.secret_box, from, data, &self.group_auth)
                 {
@@ -146,8 +145,7 @@ impl SessionManager {
                     HandleResult::Error
                 }
             }
-            2 => {
-                // Ack
+            Some(SessionType::Ack) => {
                 if let Some(ack) =
                     crate::SessionAck::decrypt(&self.secret_box, from, data, &self.group_auth)
                 {
@@ -164,11 +162,7 @@ impl SessionManager {
                     HandleResult::Error
                 }
             }
-            3 => {
-                // Traffic
-                self.handle_traffic(from, data)
-            }
-            _ => HandleResult::Ignored,
+            Some(SessionType::Traffic) => self.handle_traffic(from, data),
         }
     }
 

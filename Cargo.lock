@@ -3562,7 +3562,6 @@ name = "yggdrasil-session"
 version = "0.1.0"
 dependencies = [
  "dashmap",
- "ed25519-dalek",
  "hex",
  "parking_lot",
  "sha2",

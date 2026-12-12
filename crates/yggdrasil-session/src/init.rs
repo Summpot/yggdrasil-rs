@@ -7,7 +7,10 @@ use yggdrasil_crypto::{
     box_crypto::{self, BoxPriv, BoxPub},
     conversion::ed_to_curve25519_public,
 };
-use yggdrasil_types::{PublicKey, SecretKey, WireError};
+use yggdrasil_types::sizes::{BOX_PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
+use yggdrasil_types::{PublicKey, SecretKey, Signature, WireError};
+
+use crate::{GroupAuth, SESSION_ACK_SIZE, SESSION_INIT_SIZE, SessionType};
 
 /// Tracks the last session init sequence number so that repeated inits within
 /// the same second still advance and are accepted by Go nodes.
@@ -35,39 +38,9 @@ fn next_session_seq() -> u64 {
     }
 }
 
-use crate::{GroupAuth, SESSION_ACK_SIZE, SESSION_INIT_SIZE};
-
-fn sign_session_bytes(from: &SecretKey, sig_bytes: &[u8], auth: &GroupAuth) -> Result<[u8; 64], WireError> {
-    let seed: [u8; 32] = from.as_bytes()[..32]
-        .try_into()
-        .map_err(|_| WireError::InvalidData)?;
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    use ed25519_dalek::Signer;
-    let sig = if auth.preimage().is_empty() {
-        signing_key.sign(sig_bytes)
-    } else {
-        let mut signed = Vec::with_capacity(auth.preimage().len() + sig_bytes.len());
-        signed.extend_from_slice(auth.preimage());
-        signed.extend_from_slice(sig_bytes);
-        signing_key.sign(&signed)
-    };
-    Ok(sig.to_bytes())
-}
-
-fn verify_session_bytes(from: &PublicKey, sig_bytes: &[u8], sig: &ed25519_dalek::Signature, auth: &GroupAuth) -> Option<()> {
-    if !from.is_valid() {
-        return None;
-    }
-    let verifying_key = ed25519_dalek::VerifyingKey::from_bytes(from.as_bytes()).ok()?;
-    use ed25519_dalek::Verifier;
-    if auth.preimage().is_empty() {
-        verifying_key.verify(sig_bytes, sig).ok()
-    } else {
-        let mut signed = Vec::with_capacity(auth.preimage().len() + sig_bytes.len());
-        signed.extend_from_slice(auth.preimage());
-        signed.extend_from_slice(sig_bytes);
-        verifying_key.verify(&signed, sig).ok()
-    }
+/// Init and Ack authenticate the same bytes, excluding the outer packet tag.
+fn signed_bytes(auth: &GroupAuth, ephemeral: &BoxPub, fields: &[u8]) -> Vec<u8> {
+    [auth.preimage(), ephemeral.as_bytes().as_slice(), fields].concat()
 }
 
 /// Session initialization message.
@@ -114,20 +87,15 @@ impl SessionInit {
         // Convert destination ed25519 key to curve25519
         let to_box = ed_to_curve25519_public(to).ok_or(WireError::InvalidData)?;
 
-        // Build signature bytes
-        let mut sig_bytes = Vec::with_capacity(32 + 32 + 32 + 8 + 8);
-        sig_bytes.extend_from_slice(from_pub.as_bytes());
-        sig_bytes.extend_from_slice(self.current.as_bytes());
-        sig_bytes.extend_from_slice(self.next.as_bytes());
-        sig_bytes.extend_from_slice(&self.key_seq.to_be_bytes());
-        sig_bytes.extend_from_slice(&self.seq.to_be_bytes());
+        let mut payload = Vec::with_capacity(crate::INIT_PAYLOAD_SIZE);
+        payload.resize(SIGNATURE_SIZE, 0);
+        payload.extend_from_slice(self.current.as_bytes());
+        payload.extend_from_slice(self.next.as_bytes());
+        payload.extend_from_slice(&self.key_seq.to_be_bytes());
+        payload.extend_from_slice(&self.seq.to_be_bytes());
 
-        let sig = sign_session_bytes(from, &sig_bytes, auth)?;
-
-        // Build payload (signature + rest of sig_bytes excluding from_pub)
-        let mut payload = Vec::with_capacity(64 + 32 + 32 + 8 + 8);
-        payload.extend_from_slice(&sig);
-        payload.extend_from_slice(&sig_bytes[32..]); // Skip from_pub
+        let sig = from.sign(&signed_bytes(auth, &from_pub, &payload[SIGNATURE_SIZE..]));
+        payload[..SIGNATURE_SIZE].copy_from_slice(sig.as_bytes());
 
         // Encrypt with precomputed shared secret
         let shared = box_crypto::precompute(&to_box, &from_priv);
@@ -135,7 +103,7 @@ impl SessionInit {
 
         // Assemble final message
         let mut data = Vec::with_capacity(SESSION_INIT_SIZE);
-        data.push(1); // sessionTypeInit
+        data.push(SessionType::Init as u8);
         data.extend_from_slice(from_pub.as_bytes());
         data.extend_from_slice(&encrypted);
 
@@ -172,34 +140,27 @@ impl SessionInit {
             return None;
         }
 
-        // Parse ephemeral box public key
-        let from_box = BoxPub::from_slice(&data[1..33])?;
-        let encrypted = &data[33..];
-
-        // Decrypt
+        let (ephemeral, encrypted) = data[1..].split_first_chunk::<BOX_PUBLIC_KEY_SIZE>()?;
+        let from_box = BoxPub::from(*ephemeral);
         let shared = box_crypto::precompute(&from_box, priv_key);
         let payload = box_crypto::open_after_precomputation(encrypted, 0, &shared)?;
-
-        if payload.len() < 64 + 32 + 32 + 8 + 8 {
+        let (signature, fields) = payload.split_first_chunk::<SIGNATURE_SIZE>()?;
+        if !from.is_valid()
+            || !from.verify(
+                &signed_bytes(auth, &from_box, fields),
+                &Signature::from_bytes(signature),
+            )
+        {
             return None;
         }
 
-        // Parse signature
-        let sig_bytes: [u8; 64] = payload[0..64].try_into().ok()?;
-        let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-
-        // Parse init fields
-        let current = BoxPub::from_slice(&payload[64..96])?;
-        let next = BoxPub::from_slice(&payload[96..128])?;
-        let key_seq = u64::from_be_bytes(payload[128..136].try_into().ok()?);
-        let seq = u64::from_be_bytes(payload[136..144].try_into().ok()?);
-
-        // Verify signature
-        let mut sig_bytes_full = Vec::with_capacity(32 + 32 + 32 + 8 + 8);
-        sig_bytes_full.extend_from_slice(from_box.as_bytes());
-        sig_bytes_full.extend_from_slice(&payload[64..]); // rest of payload
-
-        verify_session_bytes(from, &sig_bytes_full, &sig, auth)?;
+        let (current, fields) = fields.split_first_chunk::<BOX_PUBLIC_KEY_SIZE>()?;
+        let (next, fields) = fields.split_first_chunk::<BOX_PUBLIC_KEY_SIZE>()?;
+        let (key_seq, seq) = fields.split_first_chunk::<8>()?;
+        let current = BoxPub::from(*current);
+        let next = BoxPub::from(*next);
+        let key_seq = u64::from_be_bytes(*key_seq);
+        let seq = u64::from_be_bytes(seq.try_into().ok()?);
 
         tracing::info!(
             from = %hex::encode(&from.as_bytes()[..8]),
@@ -244,7 +205,7 @@ impl SessionAck {
             "Session Ack: Encrypting Ack message"
         );
         let mut data = self.inner.encrypt(from, to, auth)?;
-        data[0] = 2; // sessionTypeAck
+        data[0] = SessionType::Ack as u8;
         tracing::debug!(
             to = %hex::encode(&to.as_bytes()[..8]),
             data_len = data.len(),
@@ -263,27 +224,24 @@ impl SessionAck {
         tracing::debug!(
             from = %hex::encode(&from.as_bytes()[..8]),
             data_len = data.len(),
-            packet_type = if data.len() > 0 { data[0] } else { 255 },
+            packet_type = data.first().copied().unwrap_or(255),
             "Session Ack: Attempting to decrypt Ack message"
         );
 
-        if data.len() != SESSION_ACK_SIZE || data[0] != 2 {
+        if data.len() != SESSION_ACK_SIZE || data[0] != SessionType::Ack as u8 {
             tracing::warn!(
                 from = %hex::encode(&from.as_bytes()[..8]),
                 data_len = data.len(),
-                packet_type = if data.len() > 0 { data[0] } else { 255 },
+                packet_type = data.first().copied().unwrap_or(255),
                 expected_len = SESSION_ACK_SIZE,
-                expected_type = 2,
+                expected_type = SessionType::Ack as u8,
                 "Session Ack: Invalid Ack message"
             );
             return None;
         }
 
-        // Create a copy with init type for decryption
-        let mut init_data = data.to_vec();
-        init_data[0] = 1;
-
-        SessionInit::decrypt(priv_key, from, &init_data, auth).map(|init| Self { inner: init })
+        // SessionInit decodes the common body after the validated tag.
+        SessionInit::decrypt(priv_key, from, data, auth).map(Self::new)
     }
 }
 
