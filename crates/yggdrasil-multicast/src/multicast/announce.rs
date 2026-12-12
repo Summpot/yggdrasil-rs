@@ -31,8 +31,7 @@ impl Multicast {
     ) {
         use rand::Rng;
 
-        while self.is_running() {
-            self.update_interfaces();
+        loop {
             let interfaces = self.interfaces();
             let factory = self.listener_factory.read().clone();
             self.retire_listeners(&interfaces, factory.as_deref()).await;
