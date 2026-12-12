@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
+use yggdrasil_multicast::PeerDiscoveredEvent;
 use yggdrasil_types::PublicKey;
 
 use super::admission::{Admission, Peer};
@@ -27,8 +28,37 @@ impl Links {
         priority: u8,
         password: &[u8],
     ) -> Result<PublicKey, LinkError> {
+        self.connect_tls(addr, sintf, link_type, priority, password, &[])
+            .await
+    }
+
+    /// Require the TLS peer to authenticate the same node key that was
+    /// advertised. Preserve the IPv6 scope and the original admin URI.
+    pub async fn connect_discovered(
+        &self,
+        event: &PeerDiscoveredEvent,
+    ) -> Result<PublicKey, LinkError> {
+        self.connect_tls(
+            event.addr,
+            "",
+            LinkType::Ephemeral,
+            event.priority,
+            event.password.as_bytes(),
+            std::slice::from_ref(&event.public_key),
+        )
+        .await
+    }
+
+    async fn connect_tls(
+        &self,
+        addr: SocketAddr,
+        sintf: &str,
+        link_type: LinkType,
+        priority: u8,
+        password: &[u8],
+        pins: &[PublicKey],
+    ) -> Result<PublicKey, LinkError> {
         let admission = self.admission()?;
-        // Discovery can supply scoped IPv6 addresses and binary passwords.
         let (tcp, remote, local) = dial_tcp_on(addr, sintf).await?;
         let stream = wrap_client_tls(tcp, None).await?;
         admission
@@ -43,7 +73,7 @@ impl Links {
                     priority,
                     password,
                     outbound: true,
-                    pins: &[],
+                    pins,
                     retry: None,
                 },
             )

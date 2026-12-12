@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use yggdrasil::{Core, NodeConfig};
-use yggdrasil_link::{LinkType, Links, LinksListenerFactory};
+use yggdrasil_link::{Links, LinksListenerFactory};
 use yggdrasil_multicast::{
     Multicast, MulticastConfig, MulticastInterfaceConfig as MulticastIfaceConfig,
     PeerDiscoveredEvent,
@@ -82,19 +82,58 @@ pub(super) async fn start(
 
 async fn dial(links: Arc<Links>, event: PeerDiscoveredEvent) {
     let addr = event.addr;
-    match links
-        .connect(
-            addr,
-            "",
-            LinkType::Ephemeral,
-            event.priority,
-            event.password.as_bytes(),
-        )
-        .await
-    {
+    match links.connect_discovered(&event).await {
         Ok(remote_key) => {
             tracing::debug!(peer = %hex::encode(&remote_key.as_bytes()[..8]), %addr, "Connected to multicast peer")
         }
         Err(error) => tracing::debug!(%addr, %error, "Failed to connect to multicast peer"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+    use yggdrasil_types::PrivateKey;
+
+    #[tokio::test]
+    async fn discovery_only_publishes_the_advertised_identity() {
+        let (server, _incoming) = Links::new(PrivateKey::generate());
+        let server = Arc::new(server);
+        server.start().await.unwrap();
+        let mut addr = "127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap();
+        addr.set_port(server.listen(addr, "", b"local").await.unwrap());
+
+        for matches in [false, true] {
+            let (client, mut events) = Links::new(PrivateKey::generate());
+            let client = Arc::new(client);
+            client.start().await.unwrap();
+            let event = PeerDiscoveredEvent {
+                public_key: if matches {
+                    *server.public_key()
+                } else {
+                    PrivateKey::generate().public_key()
+                },
+                addr,
+                interface: "test".into(),
+                priority: 3,
+                password: "local".into(),
+            };
+            timeout(Duration::from_secs(5), dial(Arc::clone(&client), event))
+                .await
+                .unwrap();
+            if matches {
+                let peer = events.try_recv().unwrap();
+                assert_eq!(peer.public_key, *server.public_key());
+                assert_eq!(peer.priority, 3);
+                assert_eq!(client.get_links()[0].info.uri, format!("tls://{addr}"));
+            } else {
+                assert!(events.try_recv().is_err());
+                assert!(client.get_links().is_empty());
+            }
+            client.stop();
+        }
+        server.stop();
     }
 }
