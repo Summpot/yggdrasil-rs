@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use yggdrasil_crypto::box_crypto::{self, BoxPriv, BoxPub, BoxShared};
 use yggdrasil_types::PublicKey;
+use yggdrasil_wire::{chop_varint, encode_varint};
 
 use crate::{
     SESSION_TRAFFIC_OVERHEAD, SESSION_TRAFFIC_OVERHEAD_MIN, SessionAck, SessionInit, SessionType,
@@ -189,9 +190,9 @@ impl SessionInfo {
         bs.push(SessionType::Traffic as u8);
 
         // Encode varints
-        encode_uvarint(&mut bs, self.local_key_seq);
-        encode_uvarint(&mut bs, self.remote_key_seq);
-        encode_uvarint(&mut bs, self.send_nonce);
+        encode_varint(&mut bs, self.local_key_seq);
+        encode_varint(&mut bs, self.remote_key_seq);
+        encode_varint(&mut bs, self.send_nonce);
 
         // Build inner payload: next_pub + msg
         let mut inner = Vec::with_capacity(32 + msg.len());
@@ -218,18 +219,10 @@ impl SessionInfo {
             return Err(DecryptError::WrongType);
         }
 
-        let mut offset = 1;
-
-        let (remote_key_seq, len) = decode_uvarint(&msg[offset..])?;
-        offset += len;
-
-        let (local_key_seq, len) = decode_uvarint(&msg[offset..])?;
-        offset += len;
-
-        let (nonce, len) = decode_uvarint(&msg[offset..])?;
-        offset += len;
-
-        let encrypted = &msg[offset..];
+        let mut encrypted = &msg[1..];
+        let remote_key_seq = chop_varint(&mut encrypted).ok_or(DecryptError::VarintError)?;
+        let local_key_seq = chop_varint(&mut encrypted).ok_or(DecryptError::VarintError)?;
+        let nonce = chop_varint(&mut encrypted).ok_or(DecryptError::VarintError)?;
 
         let from_current = remote_key_seq == self.remote_key_seq;
         let from_next = remote_key_seq == self.remote_key_seq + 1;
@@ -372,34 +365,4 @@ pub enum DecryptError {
     InvalidKey,
     /// Varint decode error.
     VarintError,
-}
-
-fn encode_uvarint(buf: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let mut byte = (value & 0x7F) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        buf.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-fn decode_uvarint(buf: &[u8]) -> Result<(u64, usize), DecryptError> {
-    let mut value: u64 = 0;
-    let mut shift = 0;
-    for (i, &byte) in buf.iter().enumerate() {
-        if shift >= 64 {
-            return Err(DecryptError::VarintError);
-        }
-        value |= ((byte & 0x7F) as u64) << shift;
-        if byte & 0x80 == 0 {
-            return Ok((value, i + 1));
-        }
-        shift += 7;
-    }
-    Err(DecryptError::VarintError)
 }
