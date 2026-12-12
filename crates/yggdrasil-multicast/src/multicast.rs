@@ -11,7 +11,7 @@ use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tracing::{debug, info, trace, warn};
 
@@ -117,7 +117,11 @@ impl std::fmt::Debug for PeerDiscoveredEvent {
 
 mod announce;
 mod interfaces;
-use announce::ListenerInfo;
+
+struct Running {
+    receive: AbortHandle,
+    stop_announcing: oneshot::Sender<()>,
+}
 
 /// Multicast peer discovery module.
 pub struct Multicast {
@@ -126,11 +130,11 @@ pub struct Multicast {
     /// Configuration.
     config: MulticastConfig,
     /// Published together only after socket setup succeeds.
-    tasks: Mutex<Option<[AbortHandle; 2]>>,
+    tasks: Mutex<Option<Running>>,
     /// Known interfaces.
     interfaces: RwLock<HashMap<String, MulticastInterface>>,
-    /// Listener info per interface.
-    listeners: RwLock<HashMap<String, ListenerInfo>>,
+    /// Serialize listener ownership across a stop followed immediately by start.
+    announcing: tokio::sync::Mutex<()>,
     /// Channel for discovered peers.
     peer_tx: mpsc::UnboundedSender<PeerDiscoveredEvent>,
     /// Factory for creating TLS listeners.
@@ -151,7 +155,7 @@ impl Multicast {
                 config,
                 tasks: Mutex::new(None),
                 interfaces: RwLock::new(HashMap::new()),
-                listeners: RwLock::new(HashMap::new()),
+                announcing: tokio::sync::Mutex::new(()),
                 peer_tx,
                 listener_factory: RwLock::new(None),
             },
@@ -196,18 +200,21 @@ impl Multicast {
         // readers run. Only the receive loop refreshes it afterwards.
         self.update_interfaces();
         let listen = tokio::spawn(self.clone().listen_loop(socket.clone(), group_addr));
-        let announce = tokio::spawn(self.clone().announce_loop(socket, group_addr));
-        *tasks = Some([listen.abort_handle(), announce.abort_handle()]);
+        let (stop_announcing, stop) = oneshot::channel();
+        tokio::spawn(self.clone().announce_loop(socket, group_addr, stop));
+        *tasks = Some(Running {
+            receive: listen.abort_handle(),
+            stop_announcing,
+        });
         Ok(())
     }
 
-    /// Stop both tasks. Restarting cannot reactivate a previous loop.
+    /// Stop receiving and signal the announcer to close its listeners.
+    /// Cleanup is asynchronous and precedes the next run's first bind.
     pub fn stop(&self) {
-        let mut tasks = self.tasks.lock();
-        if let Some(handles) = tasks.take() {
-            for handle in handles {
-                handle.abort();
-            }
+        if let Some(tasks) = self.tasks.lock().take() {
+            tasks.receive.abort();
+            let _ = tasks.stop_announcing.send(());
             info!("Stopped multicast module");
         }
     }
@@ -454,64 +461,49 @@ mod tests {
         assert_eq!(event.password, "test");
     }
 
-    #[test]
-    fn failed_start_is_retryable_and_disabled_config_remains_stopped() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let config = MulticastConfig {
-                    group_addr: "invalid".into(),
-                    ..Default::default()
-                };
-                let (mc, _) = Multicast::new(PublicKey::default(), config);
-                let mc = Arc::new(mc);
-                for _ in 0..2 {
-                    assert!(matches!(
-                        mc.clone().start().await,
-                        Err(MulticastError::AddressResolve(_))
-                    ));
-                    assert!(!mc.is_running());
-                }
-                let (disabled, _) =
-                    Multicast::new(PublicKey::default(), MulticastConfig::new(Vec::new()));
-                let disabled = Arc::new(disabled);
-                disabled.clone().start().await.unwrap();
-                assert!(!disabled.is_running());
-            });
+    #[tokio::test]
+    async fn failed_start_is_retryable_and_disabled_config_remains_stopped() {
+        let config = MulticastConfig {
+            group_addr: "invalid".into(),
+            ..Default::default()
+        };
+        let (mc, _) = Multicast::new(PublicKey::default(), config);
+        let mc = Arc::new(mc);
+        for _ in 0..2 {
+            assert!(matches!(
+                mc.clone().start().await,
+                Err(MulticastError::AddressResolve(_))
+            ));
+            assert!(!mc.is_running());
+        }
+        let (disabled, _) = Multicast::new(PublicKey::default(), MulticastConfig::new(Vec::new()));
+        let disabled = Arc::new(disabled);
+        disabled.clone().start().await.unwrap();
+        assert!(!disabled.is_running());
     }
 
-    #[test]
-    fn rapid_restart_does_not_leave_old_tasks_running() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                // A never-matching interface and ephemeral port keep the test local.
-                let config = MulticastConfig {
-                    interfaces: vec![
-                        crate::MulticastInterfaceConfig::new("a^", false, true).unwrap(),
-                    ],
-                    group_addr: "[ff02::114]:0".into(),
-                };
-                let (mc, _) = Multicast::new(PublicKey::default(), config);
-                let mc = Arc::new(mc);
-                for _ in 0..3 {
-                    mc.clone().start().await.unwrap();
-                    assert!(mc.is_running());
-                    assert!(matches!(
-                        mc.clone().start().await,
-                        Err(MulticastError::AlreadyStarted)
-                    ));
-                    tokio::task::yield_now().await;
-                    mc.stop();
-                    mc.stop();
-                    assert!(!mc.is_running());
-                }
-                tokio::task::yield_now().await;
-                assert_eq!(Arc::strong_count(&mc), 1);
-            });
+    #[tokio::test]
+    async fn rapid_restart_does_not_leave_old_tasks_running() {
+        // A never-matching interface and ephemeral port keep the test local.
+        let config = MulticastConfig {
+            interfaces: vec![crate::MulticastInterfaceConfig::new("a^", false, true).unwrap()],
+            group_addr: "[ff02::114]:0".into(),
+        };
+        let (mc, _) = Multicast::new(PublicKey::default(), config);
+        let mc = Arc::new(mc);
+        for _ in 0..3 {
+            mc.clone().start().await.unwrap();
+            assert!(mc.is_running());
+            assert!(matches!(
+                mc.clone().start().await,
+                Err(MulticastError::AlreadyStarted)
+            ));
+            tokio::task::yield_now().await;
+            mc.stop();
+            mc.stop();
+            assert!(!mc.is_running());
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(Arc::strong_count(&mc), 1);
     }
 }
