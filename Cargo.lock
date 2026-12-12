@@ -3459,12 +3459,10 @@ version = "0.1.0"
 dependencies = [
  "crypto_box",
  "curve25519-dalek",
- "generic-array",
  "hex",
  "salsa20",
  "sha2",
  "subtle",
- "typenum",
  "x25519-dalek",
  "xsalsa20poly1305",
  "yggdrasil-types",

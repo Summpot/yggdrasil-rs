@@ -9,6 +9,7 @@ use crypto_box::{
 };
 
 use subtle::ConstantTimeEq;
+use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
 use yggdrasil_types::{CryptoError, sizes::*};
 use zeroize::Zeroize;
 
@@ -156,32 +157,20 @@ impl BoxShared {
         let public = PublicKey::from(their_public.0);
         let dh_result = secret.diffie_hellman(&public);
 
-        // Apply HSalsa20 to the DH result, matching NaCl's Precompute
-        // Go: box.Precompute calls: curve25519.ScalarMult followed by salsa.HSalsa20
-        // See: https://github.com/golang/crypto/blob/main/nacl/box/box.go#L79-L81
-        //   curve25519.ScalarMult(sharedKey, privateKey, peersPublicKey)
-        //   salsa.HSalsa20(sharedKey, &zeros, sharedKey, &salsa.Sigma)
-        //
-        // NaCl box uses crypto_core_hsalsa20(sharedkey, zero, sharedkey, sigma)
-        // where sigma = "expand 32-byte k"
-        use salsa20::hsalsa;
-        const ZERO: [u8; 16] = [0u8; 16];
-
-        use generic_array::GenericArray;
-        let key = GenericArray::from_slice(dh_result.as_bytes());
-        let input = GenericArray::from_slice(&ZERO);
-
-        // HSalsa20 uses 10 rounds (U10), matching Salsa20/20
-        // Each "round" in the generic parameter means one full round (column + diagonal)
-        let shared_result = hsalsa::<typenum::consts::U10>(key, input);
-
-        Self(*shared_result.as_ref())
+        // Ten double rounds, with the 16-byte zero input used by NaCl.
+        use salsa20::{cipher::consts::U10, hsalsa};
+        let shared_result = hsalsa::<U10>(dh_result.as_bytes().into(), &Default::default());
+        Self(shared_result.into())
     }
 
     /// Get the raw bytes.
     #[inline]
     pub fn as_bytes(&self) -> &[u8; BOX_SHARED_SIZE] {
         &self.0
+    }
+
+    fn cipher(&self) -> XSalsa20Poly1305 {
+        XSalsa20Poly1305::new(self.as_bytes().into())
     }
 }
 
@@ -230,72 +219,50 @@ pub fn open_after_precomputation(
 
 /// Create a nonce from a u64 value.
 /// The nonce is 24 bytes with the u64 in the last 8 bytes (big-endian).
-fn nonce_for_u64(value: u64) -> [u8; BOX_NONCE_SIZE] {
+fn nonce_for_u64(value: u64) -> Nonce {
     let mut nonce = [0u8; BOX_NONCE_SIZE];
     nonce[BOX_NONCE_SIZE - 8..].copy_from_slice(&value.to_be_bytes());
-    nonce
+    nonce.into()
 }
 
-/// Encrypt a message using precomputed shared secret.
-/// Uses a u64 nonce that is converted to a 24-byte nonce.
+// Keep the direct SalsaBox API separate from NaCl precomputation. They
+// agree on generated keypairs but differ on some raw public key inputs.
+fn direct_cipher(their_public: &BoxPub, my_private: &BoxPriv) -> SalsaBox {
+    SalsaBox::new(
+        &their_public.to_box_public_key(),
+        &my_private.to_box_secret_key(),
+    )
+}
+
+/// Encrypt a message directly with a public/private key pair.
 pub fn box_seal(
     msg: &[u8],
     nonce: u64,
     their_public: &BoxPub,
     my_private: &BoxPriv,
 ) -> Result<Vec<u8>, CryptoError> {
-    let their_pk = their_public.to_box_public_key();
-    let my_sk = my_private.to_box_secret_key();
-    let the_box = SalsaBox::new(&their_pk, &my_sk);
-
-    let nonce_bytes = nonce_for_u64(nonce);
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    the_box
-        .encrypt(nonce, msg)
+    direct_cipher(their_public, my_private)
+        .encrypt(&nonce_for_u64(nonce), msg)
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
-/// Decrypt a message using precomputed shared secret.
-/// Uses a u64 nonce that is converted to a 24-byte nonce.
+/// Decrypt a message directly with a public/private key pair.
 pub fn box_open(
     ciphertext: &[u8],
     nonce: u64,
     their_public: &BoxPub,
     my_private: &BoxPriv,
 ) -> Result<Vec<u8>, CryptoError> {
-    let their_pk = their_public.to_box_public_key();
-    let my_sk = my_private.to_box_secret_key();
-    let the_box = SalsaBox::new(&their_pk, &my_sk);
-
-    let nonce_bytes = nonce_for_u64(nonce);
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    the_box
-        .decrypt(nonce, ciphertext)
+    direct_cipher(their_public, my_private)
+        .decrypt(&nonce_for_u64(nonce), ciphertext)
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
 /// Encrypt a message using precomputed shared secret.
 pub fn box_seal_with_shared(msg: &[u8], nonce: u64, shared: &BoxShared) -> Vec<u8> {
-    // For shared secret encryption, we need to use a different approach
-    // since crypto_box doesn't directly support precomputed secrets
-    // We'll use XSalsa20-Poly1305 directly with the shared secret
-
-    use crypto_box::aead::KeyInit;
-
-    // Use XSalsa20Poly1305 with the shared secret as key
-    use xsalsa20poly1305::{Key, XSalsa20Poly1305};
-
-    let key = Key::from_slice(shared.as_bytes());
-    let cipher = XSalsa20Poly1305::new(key);
-
-    // Use full 24-byte nonce for XSalsa20
-    let nonce_bytes = nonce_for_u64(nonce);
-    let nonce = xsalsa20poly1305::Nonce::from_slice(&nonce_bytes);
-
-    cipher
-        .encrypt(nonce, msg)
+    shared
+        .cipher()
+        .encrypt(&nonce_for_u64(nonce), msg)
         .expect("encryption should not fail")
 }
 
@@ -305,18 +272,9 @@ pub fn box_open_with_shared(
     nonce: u64,
     shared: &BoxShared,
 ) -> Result<Vec<u8>, CryptoError> {
-    use crypto_box::aead::KeyInit;
-    use xsalsa20poly1305::{Key, XSalsa20Poly1305};
-
-    let key = Key::from_slice(shared.as_bytes());
-    let cipher = XSalsa20Poly1305::new(key);
-
-    // Use full 24-byte nonce for XSalsa20
-    let nonce_bytes = nonce_for_u64(nonce);
-    let nonce = xsalsa20poly1305::Nonce::from_slice(&nonce_bytes);
-
-    cipher
-        .decrypt(nonce, ciphertext)
+    shared
+        .cipher()
+        .decrypt(&nonce_for_u64(nonce), ciphertext)
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
@@ -345,6 +303,29 @@ mod tests {
         let (pub_key, priv_key) = generate_box_keypair();
         let derived = priv_key.public_key();
         assert_eq!(pub_key.as_bytes(), derived.as_bytes());
+    }
+
+    #[test]
+    fn generated_keypairs_interoperate_across_box_apis() {
+        let (a, sk_a) = generate_box_keypair();
+        let (b, sk_b) = generate_box_keypair();
+        let shared_a = precompute(&b, &sk_a);
+        let shared_b = precompute(&a, &sk_b);
+        for nonce in [0, 1, 0x0102030405060708, u64::MAX] {
+            let msg = nonce.to_be_bytes();
+            let direct = box_seal(&msg, nonce, &b, &sk_a).unwrap();
+            let cached = seal_after_precomputation(&msg, nonce, &shared_a);
+            assert_eq!(direct, cached);
+            assert_eq!(box_open(&cached, nonce, &a, &sk_b).unwrap(), msg);
+            assert_eq!(
+                open_after_precomputation(&direct, nonce, &shared_b).unwrap(),
+                msg
+            );
+            let mut tampered = direct;
+            tampered[0] ^= 1;
+            assert!(box_open(&tampered, nonce, &a, &sk_b).is_err());
+            assert!(open_after_precomputation(&tampered, nonce, &shared_b).is_none());
+        }
     }
 
     #[test]
@@ -495,7 +476,19 @@ mod tests {
         let shared = BoxShared::new(&their_pub, &my_priv);
         let encrypted = box_seal_with_shared(message, nonce, &shared);
 
-        // Expected ciphertext (verified against Go)
+        // The direct API accepts arbitrary 32-byte inputs. Its original
+        // output here differs from the Go-compatible precomputed path.
+        let direct = box_seal(message, nonce, &their_pub, &my_priv).unwrap();
+        assert_eq!(
+            hex::encode(&direct),
+            "fc92bca10284fe655df857714b3225da509a312bdaeac49aabf2fbd4ac167f2453"
+        );
+        assert_eq!(
+            box_open(&direct, nonce, &their_pub, &my_priv).unwrap(),
+            message
+        );
+
+        // Expected precomputed ciphertext (verified against Go)
         let expected_ct =
             hex::decode("bb5421d159a824d7d02d38a6986a7e97c6cbb8bbd9c83ec7e7fa1c24b6dd75a83c")
                 .unwrap();
@@ -513,7 +506,10 @@ mod tests {
     /// Regression test: Ensure we're using HSalsa20 with correct round count (10 rounds)
     #[test]
     fn test_hsalsa20_rounds_regression() {
-        use generic_array::GenericArray;
+        use salsa20::cipher::{
+            consts::{U10, U20},
+            generic_array::GenericArray,
+        };
         use salsa20::hsalsa;
         use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 
@@ -537,10 +533,10 @@ mod tests {
         const ZERO: [u8; 16] = [0u8; 16];
         let key = GenericArray::from_slice(dh_result.as_bytes());
         let input = GenericArray::from_slice(&ZERO);
-        let shared_correct = hsalsa::<typenum::consts::U10>(key, input);
+        let shared_correct = hsalsa::<U10>(key, input);
 
         // This is what U20 (WRONG) would produce
-        let shared_wrong = hsalsa::<typenum::consts::U20>(key, input);
+        let shared_wrong = hsalsa::<U20>(key, input);
 
         let expected_correct =
             hex::decode("901205f8d288b240566c4a476b84283f21583db4ad30f802dfeb69f0da1061b8")

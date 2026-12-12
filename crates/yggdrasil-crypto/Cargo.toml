@@ -16,7 +16,5 @@ curve25519-dalek.workspace = true
 crypto_box.workspace = true
 xsalsa20poly1305.workspace = true
 salsa20.workspace = true
-generic-array = "0.14"
-typenum = "1.19"
 sha2.workspace = true
 hex.workspace = true
