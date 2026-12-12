@@ -12,6 +12,7 @@
 
 use std::io;
 
+use bytes::{Buf, BufMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tracing::trace;
 use yggdrasil_types::sizes::{PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
@@ -118,38 +119,29 @@ impl VersionMetadata {
 
         let mut buf = Vec::with_capacity(128);
 
-        // Preamble
         buf.extend_from_slice(b"meta");
-
-        // Placeholder for length
-        buf.extend_from_slice(&[0u8; 2]);
-
-        // Major version
-        buf.extend_from_slice(&META_VERSION_MAJOR.to_be_bytes());
-        buf.extend_from_slice(&2u16.to_be_bytes()); // length
-        buf.extend_from_slice(&self.major_version.to_be_bytes());
-
-        // Minor version
-        buf.extend_from_slice(&META_VERSION_MINOR.to_be_bytes());
-        buf.extend_from_slice(&2u16.to_be_bytes()); // length
-        buf.extend_from_slice(&self.minor_version.to_be_bytes());
-
-        // Public key
-        buf.extend_from_slice(&META_PUBLIC_KEY.to_be_bytes());
-        buf.extend_from_slice(&(PUBLIC_KEY_SIZE as u16).to_be_bytes());
-        buf.extend_from_slice(self.public_key.as_bytes());
-
-        // Priority
-        buf.extend_from_slice(&META_PRIORITY.to_be_bytes());
-        buf.extend_from_slice(&1u16.to_be_bytes()); // length
-        buf.push(self.priority);
+        buf.put_u16(0); // Fill in the payload length after signing.
+        for (tag, value) in [
+            (
+                META_VERSION_MAJOR,
+                self.major_version.to_be_bytes().as_slice(),
+            ),
+            (META_VERSION_MINOR, &self.minor_version.to_be_bytes()),
+            (META_PUBLIC_KEY, self.public_key.as_bytes()),
+            (META_PRIORITY, &[self.priority]),
+        ] {
+            buf.put_u16(tag);
+            buf.put_u16(u16::try_from(value.len()).map_err(|_| HandshakeError::InvalidLength)?);
+            buf.extend_from_slice(value);
+        }
 
         let hash = peering_digest(password, self.public_key.as_bytes());
         let signature = private_key.sign(&hash);
         buf.extend_from_slice(signature.as_bytes());
 
         // Fill in the length (everything after the 6-byte header)
-        let payload_len = (buf.len() - 6) as u16;
+        let payload_len =
+            u16::try_from(buf.len() - 6).map_err(|_| HandshakeError::InvalidLength)?;
         buf[4..6].copy_from_slice(&payload_len.to_be_bytes());
 
         trace!(
@@ -195,52 +187,11 @@ impl VersionMetadata {
 
         trace!(payload_len = payload_len, "Received handshake payload");
 
-        // Extract signature (last 64 bytes)
-        let sig_bytes: [u8; SIGNATURE_SIZE] =
-            payload[payload_len - SIGNATURE_SIZE..].try_into().unwrap();
-        let signature = Signature::from(sig_bytes);
-
-        // Parse TLV fields from remaining payload
-        let mut metadata = VersionMetadata::new();
-        let tlv_data = &payload[..payload_len - SIGNATURE_SIZE];
-
-        let mut offset = 0;
-        while offset + 4 <= tlv_data.len() {
-            let op = u16::from_be_bytes([tlv_data[offset], tlv_data[offset + 1]]);
-            let op_len = u16::from_be_bytes([tlv_data[offset + 2], tlv_data[offset + 3]]) as usize;
-            offset += 4;
-
-            if offset + op_len > tlv_data.len() {
-                break;
-            }
-
-            let value = &tlv_data[offset..offset + op_len];
-            offset += op_len;
-
-            match op {
-                META_VERSION_MAJOR if value.len() >= 2 => {
-                    metadata.major_version = u16::from_be_bytes([value[0], value[1]]);
-                }
-                META_VERSION_MINOR if value.len() >= 2 => {
-                    metadata.minor_version = u16::from_be_bytes([value[0], value[1]]);
-                }
-                META_PUBLIC_KEY if value.len() >= PUBLIC_KEY_SIZE => {
-                    let mut key_bytes = [0u8; PUBLIC_KEY_SIZE];
-                    key_bytes.copy_from_slice(&value[..PUBLIC_KEY_SIZE]);
-                    let key = PublicKey::from(key_bytes);
-                    if !key.is_valid() {
-                        return Err(HandshakeError::InvalidPublicKey);
-                    }
-                    metadata.public_key = key;
-                }
-                META_PRIORITY if !value.is_empty() => {
-                    metadata.priority = value[0];
-                }
-                _ => {
-                    // Unknown field, skip
-                }
-            }
-        }
+        let (fields, signature) = payload
+            .split_last_chunk::<SIGNATURE_SIZE>()
+            .ok_or(HandshakeError::InvalidLength)?;
+        let signature = Signature::from_bytes(signature);
+        let metadata = Self::parse_fields(fields)?;
 
         // Verify signature
         let hash = peering_digest(password, metadata.public_key.as_bytes());
@@ -261,6 +212,49 @@ impl VersionMetadata {
         );
 
         Ok(metadata)
+    }
+
+    // Default versions and priority are valid when omitted, but the default
+    // key is never an identity. Only a validated key may reach verification.
+    fn parse_fields(mut fields: &[u8]) -> Result<Self, HandshakeError> {
+        let Self {
+            mut major_version,
+            mut minor_version,
+            mut priority,
+            ..
+        } = Self::default();
+        let mut public_key = None;
+        while fields.len() >= 4 {
+            let tag = fields.get_u16();
+            let len = fields.get_u16() as usize;
+            let Some((mut value, rest)) = fields.split_at_checked(len) else {
+                break;
+            };
+            fields = rest;
+            match tag {
+                META_VERSION_MAJOR if value.len() >= 2 => major_version = value.get_u16(),
+                META_VERSION_MINOR if value.len() >= 2 => minor_version = value.get_u16(),
+                META_PRIORITY if !value.is_empty() => priority = value[0],
+                META_PUBLIC_KEY => {
+                    let Some(bytes) = value.first_chunk::<PUBLIC_KEY_SIZE>() else {
+                        continue;
+                    };
+                    let key = PublicKey::from(*bytes);
+                    if !key.is_valid() {
+                        return Err(HandshakeError::InvalidPublicKey);
+                    }
+                    public_key = Some(key);
+                }
+                _ => {} // Preserve unknown extensions and short optional fields.
+            }
+        }
+        Ok(Self {
+            major_version,
+            minor_version,
+            priority,
+            // Keep the existing authentication error for a missing field.
+            public_key: public_key.ok_or(HandshakeError::IncorrectPassword)?,
+        })
     }
 
     /// Check if this metadata is compatible with local version.
@@ -402,8 +396,54 @@ mod tests {
         assert_eq!((meta.major_version, meta.minor_version), (0, 5));
         let bytes = meta.encode(&key, b"test").unwrap();
         assert_eq!(&bytes[..6], b"meta\x00\x75");
+        assert_eq!(
+            hex::encode(&bytes[6..bytes.len() - SIGNATURE_SIZE]),
+            concat!(
+                "00000002000000010002000500020020",
+                "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+                "0003000107"
+            )
+        );
         assert_eq!(&bytes[bytes.len() - 64..], key.sign(&digest).as_bytes());
         meta.minor_version += 1;
         assert!(!meta.check());
+    }
+
+    #[tokio::test]
+    async fn metadata_requires_a_complete_identity_and_tolerates_extensions() {
+        let key = PrivateKey::generate();
+        let meta = VersionMetadata::with_key(key.public_key(), 7);
+        let bytes = meta.encode(&key, b"test").unwrap();
+        let sig = &bytes[bytes.len() - SIGNATURE_SIZE..];
+        let decode = async |fields: &[u8]| {
+            let len = ((fields.len() + sig.len()) as u16).to_be_bytes();
+            let payload = [b"meta".as_slice(), &len, fields, sig].concat();
+            VersionMetadata::decode(&mut &payload[..], b"test").await
+        };
+
+        for fields in [b"".as_slice(), &[0, 2, 0, 1, 0], &[0, 2, 0, 32, 0]] {
+            assert!(matches!(
+                decode(fields).await,
+                Err(HandshakeError::IncorrectPassword)
+            ));
+        }
+        let public = [b"\0\x02\0\x20".as_slice(), key.public_key().as_bytes()].concat();
+        let invalid = [b"\0\x02\0\x20".as_slice(), &[0; PUBLIC_KEY_SIZE], &public].concat();
+        assert!(matches!(
+            decode(&invalid).await,
+            Err(HandshakeError::InvalidPublicKey)
+        ));
+
+        // Unknown fields and a partial extension do not change the accepted identity.
+        let extended = [
+            b"\0\x20\0\x01A".as_slice(),
+            &public,
+            b"\0\x03\0\x02\x07Z\0\x11\0\x10",
+        ]
+        .concat();
+        let parsed = decode(&extended).await.unwrap();
+        assert_eq!(parsed.public_key, key.public_key());
+        assert_eq!(parsed.priority, 7);
+        assert!(parsed.check());
     }
 }
