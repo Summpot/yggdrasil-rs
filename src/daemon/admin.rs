@@ -72,24 +72,28 @@ pub(super) fn attach(
     );
 }
 
-pub(super) fn publish_interfaces(admin: &AdminServer, mc: &Multicast) {
-    let ifaces = mc
-        .interfaces()
-        .into_iter()
-        .map(|(name, iface)| {
-            let address = iface
-                .addrs
-                .first()
-                .map(|a| format!("[{}]:{}", a, iface.port))
-                .unwrap_or_else(|| "-".to_string());
-            MulticastInterfaceState {
-                name,
-                address,
-                beacon: iface.beacon,
-                listen: iface.listen,
-                password: !iface.password.is_empty(),
-            }
-        })
-        .collect();
-    admin.set_multicast_interfaces(ifaces);
+pub(super) fn attach_interfaces(admin: &AdminServer, mc: &Arc<Multicast>) {
+    let mc = Arc::downgrade(mc);
+    admin.add_multicast_handler(move |_| {
+        let Some(mc) = mc.upgrade() else {
+            return Vec::new();
+        };
+        mc.interfaces()
+            .into_iter()
+            .map(|(name, iface)| {
+                let address = iface
+                    .addrs
+                    .first()
+                    .map(|a| format!("[{}]:{}", a, iface.port))
+                    .unwrap_or_else(|| "-".to_string());
+                MulticastInterfaceState {
+                    name,
+                    address,
+                    beacon: iface.beacon,
+                    listen: iface.listen,
+                    password: !iface.password.is_empty(),
+                }
+            })
+            .collect()
+    });
 }

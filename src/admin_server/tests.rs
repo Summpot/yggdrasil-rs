@@ -127,6 +127,38 @@ async fn admin_json_uses_go_field_names() {
 }
 
 #[tokio::test]
+async fn multicast_handler_reads_current_interfaces_in_name_order() {
+    let (server, _) = server_with_core();
+    let catalog = server.get_handler_list();
+    let source = Arc::new(RwLock::new(Vec::new()));
+    let live = Arc::clone(&source);
+    server.add_multicast_handler(move |_| live.read().clone());
+    assert_eq!(catalog, server.get_handler_list());
+    let command = "getMulticastInterfaces";
+    assert_eq!(
+        req(&server, command, None).await["multicast_interfaces"],
+        serde_json::json!([])
+    );
+    for name in ["z", "a"] {
+        source.write().push(MulticastInterfaceState {
+            name: name.into(),
+            address: "-".into(),
+            beacon: false,
+            listen: true,
+            password: true,
+        });
+    }
+    let reply = req(&server, command, None).await;
+    assert_eq!(reply["multicast_interfaces"][0]["name"], "a");
+    assert_eq!(reply["multicast_interfaces"][1]["name"], "z");
+    source.write().clear();
+    assert_eq!(
+        req(&server, command, None).await["multicast_interfaces"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
 async fn get_tree_and_paths_come_from_router_state() {
     let (server, core) = server_with_core();
     let mut router = Router::new(

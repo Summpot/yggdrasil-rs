@@ -41,7 +41,7 @@ async fn run_until(
     }
     let multicast = discovery::start(&mut tasks, &config, &core, links.as_ref()).await;
     if let (Some(admin), Some(mc)) = (&admin, &multicast) {
-        admin::publish_interfaces(admin, mc);
+        admin::attach_interfaces(admin, mc);
     }
     let tun = tun::start(
         &mut tasks,

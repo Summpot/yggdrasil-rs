@@ -1,6 +1,6 @@
 //! Local interface snapshots.
 
-use super::{AdminServer, body};
+use super::{AdminContext, AdminServer, MulticastInterfaceState, body};
 use crate::admin::responses::{GetMulticastInterfacesResponse, GetTUNResponse, MulticastInterface};
 
 pub(super) fn register(server: &AdminServer) {
@@ -11,24 +11,35 @@ pub(super) fn register(server: &AdminServer) {
             mtu: ctx.tun_mtu.unwrap_or_default(),
         })
     });
-    server.add_handler(
-        "getMulticastInterfaces",
-        "Show which interfaces multicast is enabled on",
-        vec![],
-        |_, ctx| {
-            let mut snapshot = ctx.multicast_interfaces.read().clone();
-            snapshot.sort_by(|a, b| a.name.cmp(&b.name));
-            let interfaces = snapshot
-                .into_iter()
-                .map(|state| MulticastInterface {
-                    name: state.name,
-                    address: state.address,
-                    beacon: state.beacon,
-                    listen: state.listen,
-                    password: state.password,
-                })
-                .collect();
-            body(GetMulticastInterfacesResponse { interfaces })
-        },
-    );
+    server.add_multicast_handler(|ctx| ctx.multicast_interfaces.read().clone());
+}
+
+impl AdminServer {
+    /// Register the source of getMulticastInterfaces, replacing the default
+    /// handler that reads snapshots provided by set_multicast_interfaces.
+    pub fn add_multicast_handler(
+        &self,
+        current: impl Fn(&AdminContext) -> Vec<MulticastInterfaceState> + Send + Sync + 'static,
+    ) {
+        self.add_handler(
+            "getMulticastInterfaces",
+            "Show which interfaces multicast is enabled on",
+            vec![],
+            move |_, ctx| {
+                let mut snapshot = current(ctx);
+                snapshot.sort_by(|a, b| a.name.cmp(&b.name));
+                let interfaces = snapshot
+                    .into_iter()
+                    .map(|state| MulticastInterface {
+                        name: state.name,
+                        address: state.address,
+                        beacon: state.beacon,
+                        listen: state.listen,
+                        password: state.password,
+                    })
+                    .collect();
+                body(GetMulticastInterfacesResponse { interfaces })
+            },
+        );
+    }
 }

@@ -51,6 +51,10 @@ class Node:
     def admin(self, *args):
         return json.loads(output(*self.ns, self.binary, "-e", self.socket, *args, "--json"))
 
+    def multicast_interfaces(self):
+        response = output(*self.ns, self.binary, "-e", self.socket, "raw", "getMulticastInterfaces")
+        return json.loads(response)["multicast_interfaces"]
+
     def routes(self):
         return output(*self.ns, "ip", "-6", "route")
 
@@ -120,10 +124,20 @@ def test_pair(options):
                 right.start(stack, Peers=[uri])
 
         wait_for("Peering", lambda: left.peered(right) and right.peered(left), timeout=35)
+        if options.transport == "multicast":
+            # A link-local address can become available after the daemon starts.
+            for node in (left, right):
+                interfaces = node.multicast_interfaces()
+                if (len(interfaces) != 1 or interfaces[0]["name"] != "eth0"
+                        or interfaces[0]["password"] is not bool(password)):
+                    raise AssertionError("Unexpected multicast interface snapshot")
         left.check(right)
         right.check(left)
         right.stop()
         wait_for("Disconnect", lambda: not left.peered(right))
+        if options.transport == "multicast":
+            output(*left.ns, "ip", "link", "delete", "eth0")
+            wait_for("Multicast interface removal", lambda: left.multicast_interfaces() == [])
         left.stop()
     print(f"{options.transport} peering, IPv6, nodeinfo and route cleanup passed")
 
