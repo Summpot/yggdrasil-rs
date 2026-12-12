@@ -30,3 +30,6 @@ tokio-tungstenite = { version = "0.28.0", features = ["native-tls"] }
 http = "1.4.0"
 pin-project-lite.workspace = true
 socket2.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

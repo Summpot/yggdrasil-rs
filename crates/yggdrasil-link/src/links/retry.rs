@@ -7,6 +7,7 @@ use tokio::task::{Id, JoinHandle};
 use tokio::time::sleep;
 use tracing::{debug, warn};
 
+use super::admission::background_setup;
 use super::{LinkState, LinkType, Links, PeerUri};
 use crate::link::endpoint_for_log;
 use crate::{HandshakeError, LinkError};
@@ -94,10 +95,8 @@ async fn retry(owner: Weak<Links>, endpoint: PeerUri, sintf: String) {
             links.cleanup_connection(&key, port, None);
         }
         drop(links);
-        match admission
-            .dial(&endpoint, &sintf, LinkType::Persistent, Some(id))
-            .await
-        {
+        let attempt = admission.dial(&endpoint, &sintf, LinkType::Persistent, Some(id));
+        match background_setup(attempt).await {
             Ok(_) => {
                 backoff = INITIAL_BACKOFF;
             }

@@ -10,7 +10,7 @@ use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
 
-use super::admission::{Admission, Peer};
+use super::admission::{Admission, Peer, background_setup};
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::quic::{accept_stream, create_server_endpoint};
@@ -285,7 +285,7 @@ fn spawn_handshake(
 ) {
     while pending.try_join_next().is_some() {}
     pending.spawn(async move {
-        if let Err(error) = task.await {
+        if let Err(error) = background_setup(task).await {
             debug!(%error, "Incoming connection failed");
         }
     });

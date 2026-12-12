@@ -17,6 +17,17 @@ use crate::LinkError;
 use crate::handshake::{VersionMetadata, perform_handshake};
 use crate::peer_handler::{PeerHandler, create_peer_channels};
 
+/// Bound the whole background attempt, including DNS, proxy negotiation,
+/// transport security and peer authentication. Caller-owned streams retain
+/// their own deadlines. Published connections have a separate lifetime.
+pub(super) async fn background_setup<T>(
+    attempt: impl Future<Output = Result<T, LinkError>>,
+) -> Result<T, LinkError> {
+    tokio::time::timeout(crate::LinkConfig::default().timeout, attempt)
+        .await
+        .map_err(|_| LinkError::Timeout)?
+}
+
 pub(super) struct Peer<'a> {
     pub uri: &'a str,
     pub protocol: &'a str,

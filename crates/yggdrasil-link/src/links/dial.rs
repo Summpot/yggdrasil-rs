@@ -8,7 +8,7 @@ use tokio::net::TcpStream;
 use yggdrasil_multicast::PeerDiscoveredEvent;
 use yggdrasil_types::PublicKey;
 
-use super::admission::{Admission, Peer};
+use super::admission::{Admission, Peer, background_setup};
 use super::interface::dial_tcp_on;
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
@@ -38,14 +38,14 @@ impl Links {
         &self,
         event: &PeerDiscoveredEvent,
     ) -> Result<PublicKey, LinkError> {
-        self.connect_tls(
+        background_setup(self.connect_tls(
             event.addr,
             "",
             LinkType::Ephemeral,
             event.priority,
             event.password.as_bytes(),
             std::slice::from_ref(&event.public_key),
-        )
+        ))
         .await
     }
 
