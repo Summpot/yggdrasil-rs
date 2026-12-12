@@ -1,9 +1,9 @@
 //! Core router implementation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use yggdrasil_address::{self, Address};
+use yggdrasil_address::{Address, addr_for_key};
 use yggdrasil_types::{PrivateKey, PublicKey};
 
 use crate::bloom::BloomManager;
@@ -90,30 +90,19 @@ impl Router {
     /// This checks all known router infos and currently connected peers, returning
     /// the first key whose derived address matches the provided address.
     pub fn key_for_address(&self, addr: &Address) -> Option<PublicKey> {
-        let mut seen = HashSet::new();
-
-        // Known router infos (includes ourselves once rooted) and connected peers.
-        let candidates = self
-            .infos
-            .keys()
-            .copied()
-            .chain(self.peers.iter().map(|(k, _)| *k))
-            .chain(std::iter::once(self.public_key));
-
-        for key in candidates {
-            // Skip duplicates to avoid extra address computations.
-            if !seen.insert(key) {
-                continue;
-            }
-
-            if let Some(derived) = yggdrasil_address::addr_for_key(&key) {
-                if &derived == addr {
-                    return Some(key);
-                }
-            }
+        // Subnet destinations use partial-key discovery in the caller.
+        if !addr.is_valid() {
+            return None;
         }
 
-        None
+        // Preserve first-match precedence for keys with identical retained
+        // bits. Revisiting a key after a miss cannot change the result.
+        self.infos
+            .keys()
+            .chain(self.peers.iter().map(|(key, _)| key))
+            .chain(std::iter::once(&self.public_key))
+            .find(|key| addr_for_key(key).as_ref() == Some(addr))
+            .copied()
     }
 
     /// Perform maintenance tasks.

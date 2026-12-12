@@ -124,3 +124,37 @@ fn link_priority_only_breaks_ties_between_ports_of_the_same_peer() {
     mark = u64::MAX;
     assert_eq!(r.lookup(&[1], &mut mark), Some((b, 9)));
 }
+
+#[test]
+fn address_resolution_preserves_announcement_peer_and_local_precedence() {
+    use yggdrasil_address::{Address, addr_for_key};
+    let mut r = router();
+    let me = *r.public_key();
+    let address = addr_for_key(&me).unwrap();
+    assert_eq!(r.key_for_address(&address), Some(me));
+
+    // Two keys can have the same retained bits. Before our own tree entry
+    // exists the connected peer wins over the final local fallback.
+    let mut bytes = *me.as_bytes();
+    bytes[31] ^= 1;
+    let alias = PublicKey::from(bytes);
+    assert_eq!(addr_for_key(&alias), Some(address));
+    r.add_peer_with_port(alias, 17, 0);
+    assert_eq!(r.key_for_address(&address), Some(alias));
+    assert!(r.become_root());
+    assert_eq!(r.key_for_address(&address), Some(me));
+
+    let other = PublicKey::from([0x35; 32]);
+    let remote = addr_for_key(&other).unwrap();
+    assert_eq!(r.key_for_address(&remote), None);
+    r.add_peer_with_port(other, 18, 0);
+    assert_eq!(r.key_for_address(&remote), Some(other));
+    r.remove_peer(&other, 18);
+    assert_eq!(r.key_for_address(&remote), None);
+    entry(&mut r, other, me, 12);
+    assert_eq!(r.key_for_address(&remote), Some(other));
+
+    let mut subnet = *remote.as_bytes();
+    subnet[..8].copy_from_slice(remote.subnet().as_bytes());
+    assert_eq!(r.key_for_address(&Address::from_bytes(subnet)), None);
+}
