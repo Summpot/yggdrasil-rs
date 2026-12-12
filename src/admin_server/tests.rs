@@ -171,19 +171,30 @@ async fn get_tree_and_paths_come_from_router_state() {
 async fn get_peers_includes_down_persistent_and_rates() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (server, _core) = server_with_core();
-    let (links, _rx) = Links::new(yggdrasil_types::PrivateKey::generate());
+    let (links, mut incoming) = Links::new(PrivateKey::generate());
     let links = Arc::new(links);
     links.start().await.unwrap();
-    links.spawn_persistent_peer("tcp://127.0.0.1:1".to_string(), String::new());
+
+    // Fail the handshake on a local endpoint under this test's control.
+    let reject = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("tcp://{}", reject.local_addr().unwrap());
+    links.spawn_persistent_peer(uri.clone(), String::new());
+    let (connection, _) = tokio::time::timeout(Duration::from_secs(5), reject.accept())
+        .await
+        .expect("dial attempt")
+        .unwrap();
+    drop(connection);
+    drop(reject);
     let mut down = None;
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let summaries = links.get_links();
-        if let Some(s) = summaries.iter().find(|s| !s.alive) {
-            if s.info.last_error.is_some() {
-                down = Some(s.clone());
-                break;
-            }
+        if let Some(s) = summaries
+            .into_iter()
+            .find(|s| s.info.uri == uri && !s.alive && s.info.last_error.is_some())
+        {
+            down = Some(s);
+            break;
         }
     }
     let down = down.expect("down persistent peer with last_error");
@@ -215,9 +226,16 @@ async fn get_peers_includes_down_persistent_and_rates() {
         .connect_uri(&connect, "", yggdrasil_link::LinkType::Persistent, 0, &[])
         .await
         .expect("connect");
-    let _ = tokio::time::timeout(Duration::from_secs(5), other_rx.recv())
-        .await
-        .expect("event");
+    // Each endpoint publishes independently. The rate tick is on the listener.
+    let (accepted, dialed) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(incoming.recv(), other_rx.recv())
+    })
+    .await
+    .expect("both peer events");
+    let accepted = accepted.expect("inbound peer");
+    let dialed = dialed.expect("outbound peer");
+    assert_eq!(&accepted.public_key, other.public_key());
+    assert_eq!(&dialed.public_key, links.public_key());
     links.add_test_bytes(12_000, 24_000);
     links.force_tick_rates();
     let peers = req(&server, "getPeers", None).await;
