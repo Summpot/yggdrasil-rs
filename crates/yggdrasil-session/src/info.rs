@@ -149,36 +149,28 @@ impl SessionInfo {
         self.seq = init.seq;
         self.remote_key_seq = init.key_seq;
 
-        // Advance our keys (this counts as a response)
-        self.recv_pub = self.send_pub;
-        self.recv_priv = self.send_priv.clone();
-        self.send_pub = self.next_pub;
-        self.send_priv = self.next_priv.clone();
-        let (next_pub, next_priv) = box_crypto::generate_keypair();
-        self.next_pub = next_pub;
-        self.next_priv = next_priv;
-        self.local_key_seq += 1;
-
-        // Don't roll back send_nonce
-        self.fix_shared(0, self.send_nonce);
+        // An authenticated update counts as a response. Keep the send nonce.
+        self.advance_local_keys(0, self.send_nonce);
         self.reset_timer();
+    }
+
+    // Every local ratchet moves send → receive and next → send. Each caller
+    // supplies the nonces established by its own protocol transition.
+    fn advance_local_keys(&mut self, recv_nonce: u64, send_nonce: u64) {
+        let (next_pub, next_priv) = box_crypto::generate_keypair();
+        self.recv_pub = self.send_pub;
+        self.send_pub = std::mem::replace(&mut self.next_pub, next_pub);
+        let send_priv = std::mem::replace(&mut self.next_priv, next_priv);
+        self.recv_priv = std::mem::replace(&mut self.send_priv, send_priv);
+        self.local_key_seq += 1;
+        self.fix_shared(recv_nonce, send_nonce);
     }
 
     /// Encrypt and format a traffic message for sending.
     pub fn encrypt_traffic(&mut self, msg: &[u8]) -> Vec<u8> {
-        self.send_nonce += 1;
-
-        // Check for nonce overflow - rotate keys if needed
+        self.send_nonce = self.send_nonce.wrapping_add(1);
         if self.send_nonce == 0 {
-            self.recv_pub = self.send_pub;
-            self.recv_priv = self.send_priv.clone();
-            self.send_pub = self.next_pub;
-            self.send_priv = self.next_priv.clone();
-            let (next_pub, next_priv) = box_crypto::generate_keypair();
-            self.next_pub = next_pub;
-            self.next_priv = next_priv;
-            self.local_key_seq += 1;
-            self.fix_shared(0, 0);
+            self.advance_local_keys(0, 0);
         }
 
         let mut bs = Vec::with_capacity(SESSION_TRAFFIC_OVERHEAD + msg.len());
@@ -306,20 +298,7 @@ impl SessionInfo {
         self.next = inner_key;
         self.remote_key_seq += 1;
 
-        // Rotate our own keys
-        self.recv_pub = self.send_pub;
-        self.recv_priv = self.send_priv.clone();
-        self.send_pub = self.next_pub;
-        self.send_priv = self.next_priv.clone();
-        self.local_key_seq += 1;
-
-        // Generate new next keys
-        let (next_pub, next_priv) = box_crypto::generate_keypair();
-        self.next_pub = next_pub;
-        self.next_priv = next_priv;
-
-        // Update nonces
-        self.fix_shared(nonce, 0);
+        self.advance_local_keys(nonce, 0);
         self.rotated = Some(Instant::now());
     }
 
@@ -360,4 +339,63 @@ pub enum DecryptError {
     InvalidKey,
     /// Varint decode error.
     VarintError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session() -> SessionInfo {
+        let (current, _) = box_crypto::generate_keypair();
+        let (next, _) = box_crypto::generate_keypair();
+        SessionInfo::new(PublicKey::default(), current, next, 1)
+    }
+
+    fn assert_advanced(info: &SessionInfo, send: BoxPub, next: BoxPub) {
+        assert_eq!(info.recv_pub, send);
+        assert_eq!(info.send_pub, next);
+        assert_eq!(info.recv_priv.public_key(), info.recv_pub);
+        assert_eq!(info.send_priv.public_key(), info.send_pub);
+        assert_eq!(info.next_priv.public_key(), info.next_pub);
+        assert_ne!(info.next_pub, next);
+        assert_eq!(info.local_key_seq, 1);
+    }
+
+    #[test]
+    fn handshake_preserves_send_nonce_and_rejects_stale_updates() {
+        let mut info = session();
+        info.send_nonce = 99;
+        let (send, next) = (info.send_pub, info.next_pub);
+        let init = SessionInit::new(&info.current, &info.next, 7);
+        assert!(info.handle_init(&init));
+        assert!(!info.handle_ack(&SessionAck::new(init)));
+        assert_advanced(&info, send, next);
+        assert_eq!(info.remote_key_seq, 7);
+        assert_eq!((info.recv_nonce, info.send_nonce), (0, 99));
+    }
+
+    #[test]
+    fn traffic_rotation_retains_the_authenticated_receive_nonce() {
+        let mut info = session();
+        let (send, next) = (info.send_pub, info.next_pub);
+        let remote = info.next;
+        let (new_remote, _) = box_crypto::generate_keypair();
+        info.rotate_keys(new_remote, 23);
+        assert_advanced(&info, send, next);
+        assert_eq!((info.current, info.next), (remote, new_remote));
+        assert_eq!(info.remote_key_seq, 1);
+        assert_eq!((info.recv_nonce, info.send_nonce), (23, 0));
+        assert!(!info.should_rotate());
+    }
+
+    #[test]
+    fn exhausted_nonce_rotates_before_encrypting_again() {
+        let mut info = session();
+        let (send, next) = (info.send_pub, info.next_pub);
+        info.send_nonce = u64::MAX;
+        let frame = info.encrypt_traffic(b"test");
+        assert_advanced(&info, send, next);
+        assert_eq!(&frame[..4], &[SessionType::Traffic as u8, 1, 0, 0]);
+        assert_eq!((info.recv_nonce, info.send_nonce), (0, 0));
+    }
 }
