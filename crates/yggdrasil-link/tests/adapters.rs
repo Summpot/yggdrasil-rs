@@ -35,10 +35,65 @@ async fn exchange(a: &dyn Link, b: &dyn Link) {
             max: 257
         })
     ));
+    // Starting a read must not prevent sending the request that will
+    // produce its reply. This also checks concurrent TLS reads and writes.
+    let mut reply = a.recv();
+    assert!(futures::poll!(&mut reply).is_pending());
+    a.send(b"request").await.unwrap();
+    assert_eq!(b.recv().await.unwrap(), b"request");
+    b.send(b"reply").await.unwrap();
+    assert_eq!(reply.await.unwrap(), b"reply");
+
+    let mut first = a.recv();
+    let mut queued = a.recv();
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut queued).is_pending());
     a.close().await.unwrap();
+    assert!(matches!(first.await, Err(LinkError::Closed)));
+    assert!(matches!(queued.await, Err(LinkError::Closed)));
     assert!(!a.is_connected());
     assert!(matches!(a.recv().await, Err(LinkError::Closed)));
     assert!(matches!(a.send(&[0; 258]).await, Err(LinkError::Closed)));
+}
+
+#[tokio::test]
+async fn tcp_adapters_exchange_in_both_directions() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a = TcpLink::connect(
+        listener.local_addr().unwrap(),
+        PublicKey::default(),
+        config(),
+    )
+    .await
+    .unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let b = TcpLink::new(stream, PublicKey::default(), false, config()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), exchange(&a, &b))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn closing_a_tcp_adapter_interrupts_an_incomplete_frame() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let link = TcpLink::connect(
+        listener.local_addr().unwrap(),
+        PublicKey::default(),
+        config(),
+    )
+    .await
+    .unwrap();
+    let (mut socket, _) = listener.accept().await.unwrap();
+    socket.write_all(&[0, 2, 42]).await.unwrap();
+    let mut receive = link.recv();
+    assert!(futures::poll!(&mut receive).is_pending());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        link.close().await.unwrap();
+        assert!(matches!(receive.await, Err(LinkError::Closed)));
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .expect("close must not wait for data from the peer");
 }
 
 #[tokio::test]

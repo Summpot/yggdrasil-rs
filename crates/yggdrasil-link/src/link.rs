@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::time::Instant;
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 use yggdrasil_types::PublicKey;
 
 /// Reserved URI option for the node handshake.
@@ -45,6 +46,36 @@ pub struct LinkInfo {
     pub outbound: bool,
     /// Time when the link was established.
     pub established: Instant,
+}
+
+/// Local close must wake both the active read and any waiting on its lock.
+/// A late subscriber sees the same state as an existing waiter.
+pub(crate) struct CloseSignal(watch::Sender<bool>);
+
+impl CloseSignal {
+    pub(crate) fn new() -> Self {
+        Self(watch::channel(false).0)
+    }
+
+    pub(crate) fn close(&self) {
+        self.0.send_replace(true);
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        *self.0.borrow()
+    }
+
+    pub(crate) async fn while_open<T>(
+        &self,
+        read: impl Future<Output = Result<T, LinkError>>,
+    ) -> Result<T, LinkError> {
+        let mut closed = self.0.subscribe();
+        tokio::select! {
+            biased;
+            _ = closed.wait_for(|&closed| closed) => Err(LinkError::Closed),
+            result = read => result,
+        }
+    }
 }
 
 /// A network link to a peer.
