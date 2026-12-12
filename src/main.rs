@@ -102,7 +102,6 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let endpoint = &cli.endpoint;
     match cli.command {
         Some(Commands::Run {
             config,
@@ -122,26 +121,7 @@ fn run(cli: Cli) -> Result<()> {
         }) => cmd_info(config, address, subnet, public_key),
         Some(Commands::NormalizeConfig { config, json }) => cmd_normalize_config(config, json),
         Some(Commands::ExportKey { config }) => cmd_export_key(config),
-        // Admin commands (flattened)
-        Some(Commands::AdminList { json }) => admin_commands::ctl_list(endpoint, json),
-        Some(Commands::GetSelf { json }) => admin_commands::ctl_get_self(endpoint, json),
-        Some(Commands::GetPeers { json, sort }) => {
-            admin_commands::ctl_get_peers(endpoint, json, sort.as_deref())
-        }
-        Some(Commands::GetNodeInfo { key, json }) => {
-            admin_commands::ctl_get_node_info(endpoint, key.as_deref(), json)
-        }
-        Some(Commands::GetTree { json }) => admin_commands::ctl_get_tree(endpoint, json),
-        Some(Commands::GetPaths { json }) => admin_commands::ctl_get_paths(endpoint, json),
-        Some(Commands::GetSessions { json }) => admin_commands::ctl_get_sessions(endpoint, json),
-        Some(Commands::GetTun { json }) => admin_commands::ctl_get_tun(endpoint, json),
-        Some(Commands::AddPeer { uri, interface }) => {
-            admin_commands::ctl_add_peer(endpoint, &uri, interface.as_deref())
-        }
-        Some(Commands::RemovePeer { uri, interface }) => {
-            admin_commands::ctl_remove_peer(endpoint, &uri, interface.as_deref())
-        }
-        Some(Commands::Raw { command, args }) => admin_commands::ctl_raw(endpoint, &command, &args),
+        Some(Commands::Admin(command)) => command.run(&cli.endpoint),
         Some(Commands::Service { action }) => service::handle_service_command(action),
         Some(Commands::Compat { .. }) => unreachable!(), // Handled above
         None => {
