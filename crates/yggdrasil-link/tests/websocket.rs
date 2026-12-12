@@ -81,10 +81,27 @@ async fn password_is_still_used_by_the_peer_handshake_and_original_identity() {
 
 #[tokio::test]
 async fn standalone_adapter_uses_the_complete_ygg_ws_client_handshake() {
-    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    use tokio_tungstenite::tungstenite::handshake::server::{
+        Callback, ErrorResponse, Request, Response,
+    };
     use tokio_tungstenite::{MaybeTlsStream, accept_hdr_async};
     use yggdrasil_link::{Link, LinkConfig, WebSocketLink};
     use yggdrasil_types::PublicKey;
+
+    struct CheckClientRequest;
+    impl Callback for CheckClientRequest {
+        fn on_request(self, req: &Request, mut resp: Response) -> Result<Response, ErrorResponse> {
+            assert_eq!(req.headers()["sec-websocket-protocol"], "ygg-ws");
+            assert_eq!(req.headers()["origin"], "https://example.test");
+            assert_eq!(req.uri().path(), "/peer");
+            assert!(!req.uri().to_string().contains("private"));
+            resp.headers_mut().insert(
+                "Sec-WebSocket-Protocol",
+                http::HeaderValue::from_static("ygg-ws"),
+            );
+            Ok(resp)
+        }
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -93,22 +110,9 @@ async fn standalone_adapter_uses_the_complete_ygg_ws_client_handshake() {
     );
     let server = async {
         let (tcp, remote) = listener.accept().await.unwrap();
-        let ws = accept_hdr_async(
-            MaybeTlsStream::Plain(tcp),
-            |req: &Request, mut resp: Response| {
-                assert_eq!(req.headers()["sec-websocket-protocol"], "ygg-ws");
-                assert_eq!(req.headers()["origin"], "https://example.test");
-                assert_eq!(req.uri().path(), "/peer");
-                assert!(!req.uri().to_string().contains("private"));
-                resp.headers_mut().insert(
-                    "Sec-WebSocket-Protocol",
-                    http::HeaderValue::from_static("ygg-ws"),
-                );
-                Ok(resp)
-            },
-        )
-        .await
-        .unwrap();
+        let ws = accept_hdr_async(MaybeTlsStream::Plain(tcp), CheckClientRequest)
+            .await
+            .unwrap();
         WebSocketLink::from_accepted(
             ws,
             PublicKey::default(),
