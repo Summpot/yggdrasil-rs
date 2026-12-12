@@ -5,12 +5,11 @@
 //! words. The wire format uses flags0 (all-zero chunks) / flags1 (all-ones
 //! chunks) plus remaining words as big-endian `u64`s.
 
-use std::collections::HashMap;
-
 use yggdrasil_types::{PublicKey, WireError, sizes::PUBLIC_KEY_SIZE};
 use yggdrasil_wire::{WireDecode, WireEncode, chop_slice};
 
-use crate::types::RouterInfo;
+mod manager;
+pub use manager::{BloomInfo, BloomManager};
 
 /// Number of bytes used for flags in the wire format (`U / 8`).
 pub const BLOOM_FILTER_F: usize = 16;
@@ -78,9 +77,16 @@ impl RoutingBloom {
 
     /// Merge another bloom filter into this one (bitwise OR of the bitset).
     pub fn merge(&mut self, other: &RoutingBloom) {
-        for (dst, src) in self.words.iter_mut().zip(other.words.iter()) {
+        self.merge_bits(other);
+    }
+
+    fn merge_bits(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (dst, src) in self.words.iter_mut().zip(&other.words) {
+            changed |= *src & !*dst != 0;
             *dst |= *src;
         }
+        changed
     }
 
     /// True when every word matches.
@@ -170,271 +176,6 @@ impl std::fmt::Debug for RoutingBloom {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let set = self.words.iter().filter(|w| **w != 0).count();
         write!(f, "RoutingBloom {{ nonzero_words: {set} }}")
-    }
-}
-
-/// Bloom filter information for a peer.
-#[derive(Debug, Clone)]
-pub struct BloomInfo {
-    /// Filter we've sent to this peer
-    pub send: RoutingBloom,
-    /// Filter we've received from this peer
-    pub recv: RoutingBloom,
-    /// Sequence number for resending
-    pub seq: u16,
-    /// Whether this peer is on the spanning tree
-    pub on_tree: bool,
-    /// Whether we need to send zeros (filter updates)
-    pub z_dirty: bool,
-}
-
-impl BloomInfo {
-    /// Create new bloom info for a peer.
-    pub fn new() -> Self {
-        Self {
-            send: RoutingBloom::new(),
-            recv: RoutingBloom::new(),
-            seq: 0,
-            on_tree: false,
-            z_dirty: false,
-        }
-    }
-}
-
-impl Default for BloomInfo {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Manager for bloom filters.
-pub struct BloomManager {
-    /// Bloom info per peer
-    blooms: HashMap<PublicKey, BloomInfo>,
-    /// Transform function for keys
-    transform: Box<dyn Fn(&PublicKey) -> PublicKey + Send + Sync>,
-}
-
-impl BloomManager {
-    /// Create a new bloom manager.
-    pub fn new() -> Self {
-        Self {
-            blooms: HashMap::new(),
-            transform: Box::new(|k| *k),
-        }
-    }
-
-    /// Set the key transform function.
-    pub fn set_transform<F>(&mut self, transform: F)
-    where
-        F: Fn(&PublicKey) -> PublicKey + Send + Sync + 'static,
-    {
-        self.transform = Box::new(transform);
-    }
-
-    /// Transform a key using the configured transform.
-    pub fn transform_key(&self, key: &PublicKey) -> PublicKey {
-        (self.transform)(key)
-    }
-
-    /// Add info for a peer.
-    pub fn add_peer(&mut self, key: PublicKey) {
-        self.blooms.insert(key, BloomInfo::new());
-    }
-
-    /// Remove info for a peer.
-    pub fn remove_peer(&mut self, key: &PublicKey) {
-        self.blooms.remove(key);
-    }
-
-    /// Get info for a peer.
-    pub fn get(&self, key: &PublicKey) -> Option<&BloomInfo> {
-        self.blooms.get(key)
-    }
-
-    /// Get mutable info for a peer.
-    pub fn get_mut(&mut self, key: &PublicKey) -> Option<&mut BloomInfo> {
-        self.blooms.get_mut(key)
-    }
-
-    /// Check if a peer is on the tree.
-    pub fn is_on_tree(&self, key: &PublicKey) -> bool {
-        self.blooms.get(key).map(|b| b.on_tree).unwrap_or(false)
-    }
-
-    /// Iterate over all peers.
-    pub fn iter(&self) -> impl Iterator<Item = (&PublicKey, &BloomInfo)> {
-        self.blooms.iter()
-    }
-
-    /// Iterate mutably over all peers.
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&PublicKey, &mut BloomInfo)> {
-        self.blooms.iter_mut()
-    }
-
-    /// Store an inbound bloom received from `from`.
-    pub fn handle_bloom(&mut self, from: &PublicKey, bloom: RoutingBloom) {
-        if let Some(info) = self.blooms.get_mut(from) {
-            info.recv = bloom;
-        }
-    }
-
-    /// Mark `key` as on/off the spanning tree (tests and explicit overrides).
-    pub fn set_on_tree(&mut self, key: &PublicKey, on_tree: bool) {
-        if let Some(info) = self.blooms.get_mut(key) {
-            info.on_tree = on_tree;
-        }
-    }
-
-    /// Recompute `on_tree` from router infos. Returns empty blooms to send to
-    /// peers that just dropped off the tree.
-    pub fn fix_on_tree(
-        &mut self,
-        self_key: &PublicKey,
-        infos: &HashMap<PublicKey, RouterInfo>,
-    ) -> Vec<(PublicKey, RoutingBloom)> {
-        let Some(self_info) = infos.get(self_key) else {
-            return Vec::new();
-        };
-        let mut dropped = Vec::new();
-        let keys: Vec<PublicKey> = self.blooms.keys().copied().collect();
-        for pk in keys {
-            let was_on = self.blooms.get(&pk).map(|b| b.on_tree).unwrap_or(false);
-            let mut on_tree = false;
-            if self_info.parent == pk {
-                on_tree = true;
-            } else if let Some(info) = infos.get(&pk) {
-                if info.parent == *self_key {
-                    on_tree = true;
-                }
-            }
-            if let Some(pbi) = self.blooms.get_mut(&pk) {
-                pbi.on_tree = on_tree;
-                if was_on && !on_tree {
-                    pbi.send = RoutingBloom::new();
-                    dropped.push((pk, pbi.send.clone()));
-                }
-            }
-        }
-        dropped
-    }
-
-    /// Build the bloom we should send to `key`.
-    ///
-    /// Unions on-tree recv filters (except `key`) plus our own transformed key.
-    /// `keep_ones` preserves previously sent 1-bits and sets `z_dirty` when
-    /// extra 1s are kept.
-    pub fn get_bloom_for(
-        &mut self,
-        self_key: &PublicKey,
-        key: &PublicKey,
-        keep_ones: bool,
-    ) -> Option<(RoutingBloom, bool)> {
-        if !self.blooms.contains_key(key) {
-            return None;
-        }
-
-        let mut b = RoutingBloom::new();
-        let xform = self.transform_key(self_key);
-        b.add_key(&xform);
-
-        let others: Vec<PublicKey> = self
-            .blooms
-            .iter()
-            .filter(|(k, pbi)| pbi.on_tree && *k != key)
-            .map(|(k, _)| *k)
-            .collect();
-        for k in others {
-            if let Some(recv) = self.blooms.get(&k).map(|p| p.recv.clone()) {
-                b.merge(&recv);
-            }
-        }
-
-        let pbi = self.blooms.get_mut(key)?;
-        if keep_ones {
-            if !pbi.z_dirty {
-                let before = b.clone();
-                b.merge(&pbi.send);
-                if !b.equal(&before) {
-                    pbi.z_dirty = true;
-                }
-            } else {
-                b.merge(&pbi.send);
-            }
-        } else {
-            pbi.z_dirty = false;
-        }
-
-        let is_new = !b.equal(&pbi.send);
-        if is_new {
-            pbi.send = b.clone();
-        } else {
-            b = pbi.send.clone();
-        }
-        Some((b, is_new))
-    }
-
-    /// Re-send dirty (or hourly) blooms to on-tree peers.
-    ///
-    /// Returns `(peer, bloom)` pairs that should go out as `ProtoBloomFilter`.
-    pub fn send_all_blooms(&mut self, self_key: &PublicKey) -> Vec<(PublicKey, RoutingBloom)> {
-        let keys: Vec<PublicKey> = self
-            .blooms
-            .iter()
-            .filter(|(_, pbi)| pbi.on_tree)
-            .map(|(k, _)| *k)
-            .collect();
-        let mut out = Vec::new();
-        for k in keys {
-            let keep_ones = self
-                .blooms
-                .get(&k)
-                .map(|p| !p.z_dirty)
-                .unwrap_or(true);
-            let Some((b, is_new)) = self.get_bloom_for(self_key, &k, keep_ones) else {
-                continue;
-            };
-            if let Some(pbi) = self.blooms.get_mut(&k) {
-                pbi.seq = pbi.seq.saturating_add(1);
-                if is_new || pbi.seq >= 3600 {
-                    out.push((k, b));
-                    pbi.seq = 0;
-                }
-            }
-        }
-        out
-    }
-
-    /// On-tree peers whose recv filter says they might care about `dest`.
-    pub fn multicast_peers(&self, from: &PublicKey, dest: &PublicKey) -> Vec<PublicKey> {
-        let xform = self.transform_key(dest);
-        self.blooms
-            .iter()
-            .filter_map(|(k, pbi)| {
-                if !pbi.on_tree || k == from {
-                    return None;
-                }
-                if pbi.recv.test(&xform) {
-                    Some(*k)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
-
-impl Default for BloomManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl std::fmt::Debug for BloomManager {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BloomManager")
-            .field("peer_count", &self.blooms.len())
-            .finish()
     }
 }
 

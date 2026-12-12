@@ -168,10 +168,9 @@ impl Router {
     /// Whether `peer`'s received filter says they might care about `dest`.
     pub fn bloom_should_forward(&self, peer: &PublicKey, dest: &PublicKey) -> bool {
         let xform = self.transform_key(dest);
-        match self.blooms.get(peer) {
-            Some(info) if info.on_tree => info.recv.test(&xform),
-            _ => false,
-        }
+        self.blooms
+            .get(peer)
+            .is_some_and(|info| info.matches(&xform))
     }
 
     /// On-tree peers whose recv filter matches `dest` (excluding `from`).
