@@ -6,15 +6,15 @@ use std::time::Duration;
 
 use yggdrasil_address::{self, Address};
 use yggdrasil_types::{PeerPort, PrivateKey, PublicKey, Signature, WireError};
-use yggdrasil_wire::{
-    PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes, Traffic, WireDecode, WireEncode,
-};
+use yggdrasil_wire::{PathNotify, RouterSigReq, RouterSigRes, Traffic, WireDecode, WireEncode};
 
 use crate::bloom::{BloomManager, RoutingBloom, WireBloom};
 use crate::config::{RouterCallbacks, RouterConfig};
 use crate::pathfinder::Pathfinder;
 use crate::peer::{PeerInfo, PeerManager};
 use crate::types::RouterInfo;
+
+mod announcements;
 
 /// The main router struct.
 pub struct Router {
@@ -238,82 +238,6 @@ impl Router {
         }
         self.responses.insert(*peer_key, res.clone());
         self.peers.update_latency(peer_key, rtt);
-    }
-
-    /// Handle a router announcement.
-    pub fn handle_announce(&mut self, from_key: &PublicKey, ann: &RouterAnnounce) -> bool {
-        if !ann.check() {
-            return false;
-        }
-
-        // Check if we should accept this announcement
-        if let Some(existing) = self.infos.get(&ann.key) {
-            // Logic to determine if new announcement is better
-            match existing.sig_res.req.seq.cmp(&ann.sig_res.req.seq) {
-                std::cmp::Ordering::Greater => return false,
-                std::cmp::Ordering::Less => {}
-                std::cmp::Ordering::Equal => {
-                    // Same seq, compare parent
-                    if existing.parent.less(&ann.parent) {
-                        return false;
-                    }
-                    if !ann.parent.less(&existing.parent) {
-                        // Same parent, compare nonce
-                        if ann.sig_res.req.nonce >= existing.sig_res.req.nonce {
-                            return false;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Accept the announcement
-        let info = RouterInfo {
-            parent: ann.parent,
-            sig_res: ann.sig_res.clone(),
-            sig: ann.sig,
-        };
-
-        // Clean up sent info
-        for sent in self.sent.values_mut() {
-            sent.remove(&ann.key);
-        }
-
-        // Store the info
-        self.infos.insert(ann.key, info);
-
-        // Mark that we received this from the sending peer
-        if let Some(sent) = self.sent.get_mut(from_key) {
-            sent.insert(ann.key);
-        }
-
-        true
-    }
-
-    /// Become the root of the tree.
-    pub fn become_root(&mut self) -> bool {
-        let res = RouterSigRes::signed(self.new_sig_req(), 0, &self.public_key, &self.private_key);
-
-        let ann = RouterAnnounce {
-            key: self.public_key,
-            parent: self.public_key,
-            sig_res: res.clone(),
-            sig: res.psig,
-        };
-
-        if !ann.check() {
-            return false;
-        }
-
-        // Update our own info
-        let info = RouterInfo {
-            parent: self.public_key,
-            sig_res: res,
-            sig: ann.sig,
-        };
-        self.infos.insert(self.public_key, info);
-
-        true
     }
 
     /// Get the ancestry path to the root for a key.
@@ -553,27 +477,6 @@ impl Router {
         self.requests.iter().map(|(k, v)| (*k, v.clone())).collect()
     }
 
-    /// Collect router announcements that have not yet been sent to peers.
-    /// Marks them as sent so repeated calls only emit new information.
-    pub fn collect_announcements(&mut self) -> Vec<(PublicKey, RouterAnnounce)> {
-        let mut out = Vec::new();
-
-        for (peer, sent_set) in self.sent.iter_mut() {
-            for (key, info) in self.infos.iter() {
-                if peer == key {
-                    // Don't send a node its own announcement
-                    continue;
-                }
-
-                if sent_set.insert(*key) {
-                    out.push((*peer, info.get_announce(*key)));
-                }
-            }
-        }
-
-        out
-    }
-
     /// Perform maintenance tasks.
     pub fn do_maintenance(&mut self) {
         self.do_root2 = self.do_root2 || self.do_root1;
@@ -787,31 +690,6 @@ impl Router {
                 self.do_root1 = true;
             }
         }
-    }
-
-    /// Use a signature response to update our routing info.
-    fn use_response(&mut self, peer_key: &PublicKey, res: &RouterSigRes) -> bool {
-        let msg = res.bytes_for_sig(&self.public_key, peer_key);
-        let sig = self.private_key.sign(&msg);
-
-        let info = RouterInfo {
-            parent: *peer_key,
-            sig_res: res.clone(),
-            sig,
-        };
-
-        let ann = info.get_announce(self.public_key);
-        if !ann.check() {
-            return false;
-        }
-
-        // Clear sent tracking
-        for sent in self.sent.values_mut() {
-            sent.remove(&self.public_key);
-        }
-
-        self.infos.insert(self.public_key, info);
-        true
     }
 
     /// Send signature requests to all peers.
