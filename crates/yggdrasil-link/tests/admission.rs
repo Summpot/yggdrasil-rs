@@ -144,3 +144,60 @@ async fn an_unrelated_option_cannot_disable_stream_pins() {
         assert_eq!(links.connection_count(), 0);
     }
 }
+
+#[tokio::test]
+async fn the_stream_records_its_own_round_trip_before_notifying_routing() {
+    use yggdrasil_link::{OutgoingPacket, PeerEvent};
+    use yggdrasil_wire::{
+        RouterSigReq, RouterSigRes, WireEncode, WirePacketType, read_frame,
+        write_frame_with_payload,
+    };
+
+    let (links, mut events) = Links::new(PrivateKey::generate());
+    links.start().await.unwrap();
+    let key = PrivateKey::generate();
+    let (local, mut peer) = duplex(4096);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (result, _) = tokio::join!(
+            connect(&links, local, "connection"),
+            remote(&mut peer, &key)
+        );
+        result.unwrap();
+        let mut event = events.recv().await.unwrap();
+        let request = RouterSigReq::new(9, 13);
+        let mut payload = Vec::new();
+        request.wire_encode(&mut payload).unwrap();
+        event
+            .outgoing_tx
+            .send(OutgoingPacket {
+                packet_type: WirePacketType::ProtoSigReq,
+                payload,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            read_frame(&mut peer).await.unwrap().packet_type,
+            WirePacketType::ProtoSigReq
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        // The peer assigned us a different port than we assigned it.
+        let response = RouterSigRes::signed(request, 91, links.public_key(), &key);
+        assert_ne!(response.port, event.peer_port);
+        let mut bytes = Vec::new();
+        response.wire_encode(&mut bytes).unwrap();
+        write_frame_with_payload(&mut peer, WirePacketType::ProtoSigRes, &bytes)
+            .await
+            .unwrap();
+        let PeerEvent::SigResponse { rtt, .. } = event.event_rx.recv().await.unwrap() else {
+            panic!("missing response");
+        };
+        assert!(rtt.as_micros() > 0);
+        assert_eq!(links.get_links()[0].rtt_us, rtt.as_micros() as u64);
+
+        // The public update hook retains its legacy key-only fallback.
+        links.update_rtt(&key.public_key(), 91, Duration::from_micros(345));
+        assert_eq!(links.get_links()[0].rtt_us, 345);
+    })
+    .await
+    .unwrap();
+}

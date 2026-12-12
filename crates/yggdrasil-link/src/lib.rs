@@ -6,6 +6,7 @@ mod framed;
 pub mod handshake;
 pub mod link;
 pub mod links;
+mod metrics;
 pub mod peer_handler;
 pub mod quic;
 pub mod socks;

@@ -202,7 +202,6 @@ impl Links {
         links.insert(
             peer.uri.to_owned(),
             LinkState {
-                uri: peer.uri.to_owned(),
                 link_type: peer.link_type,
                 protocol: peer.protocol.to_owned(),
                 conn: Some(LinkConnection {

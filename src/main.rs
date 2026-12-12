@@ -485,7 +485,6 @@ async fn start_links(
                                 rtt_ms = rtt.as_millis(),
                                 "Received signature response"
                             );
-                            links_for_peer.update_rtt(&from, res.port, rtt);
                             routing_for_peer.handle_sig_response(
                                 from,
                                 res,

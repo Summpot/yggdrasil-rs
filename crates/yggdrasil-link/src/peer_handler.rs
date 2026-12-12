@@ -20,7 +20,7 @@ use yggdrasil_wire::{
 };
 
 use crate::LinkError;
-use crate::links::LinkMetrics;
+use crate::metrics::LinkMetrics;
 
 mod protocol;
 use protocol::PeerProtocol;
@@ -181,6 +181,13 @@ where
             }
             match protocol.receive(packet, &mut writer).await {
                 Ok(Some(event)) => {
+                    // The remote signature contains its own port. The local
+                    // metric belongs to this stream even if that port differs.
+                    if let (Some(metrics), PeerEvent::SigResponse { rtt, .. }) =
+                        (&self.metrics, &event)
+                    {
+                        metrics.record_rtt(*rtt);
+                    }
                     let _ = self.event_tx.send(event);
                 }
                 Ok(None) => {}

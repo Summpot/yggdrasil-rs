@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -24,8 +24,11 @@ mod incoming;
 mod interface;
 pub use interface::{apply_source_interface, source_interface_bind_needed};
 mod server;
+mod snapshot;
 mod uri;
+pub use crate::metrics::LinkMetrics;
 pub use server::LinksListenerFactory;
+pub use snapshot::LinkSummary;
 use uri::PeerUri;
 pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
 
@@ -75,65 +78,6 @@ pub struct LinkInfo {
     pub last_error_time: Option<Instant>,
 }
 
-/// Metrics for a live link connection.
-#[derive(Debug)]
-pub struct LinkMetrics {
-    /// Bytes received.
-    pub rx: AtomicU64,
-    /// Bytes transmitted.
-    pub tx: AtomicU64,
-    /// Receive rate in bytes/sec (updated on the 1s tick).
-    pub rx_rate: AtomicU64,
-    /// Transmit rate in bytes/sec (updated on the 1s tick).
-    pub tx_rate: AtomicU64,
-    last_rx: AtomicU64,
-    last_tx: AtomicU64,
-    last_tick: parking_lot::Mutex<Instant>,
-    /// Whether the connection is still alive.
-    pub alive: AtomicBool,
-    /// Last measured RTT in microseconds.
-    pub rtt_us: AtomicU64,
-}
-
-impl LinkMetrics {
-    fn new() -> Self {
-        Self {
-            rx: AtomicU64::new(0),
-            tx: AtomicU64::new(0),
-            rx_rate: AtomicU64::new(0),
-            tx_rate: AtomicU64::new(0),
-            last_rx: AtomicU64::new(0),
-            last_tx: AtomicU64::new(0),
-            last_tick: parking_lot::Mutex::new(Instant::now()),
-            alive: AtomicBool::new(true),
-            rtt_us: AtomicU64::new(0),
-        }
-    }
-
-    /// Recompute RX/TX rates from the byte counters if `min_elapsed` has passed.
-    pub fn tick_rates(&self, min_elapsed: Duration) {
-        let mut last = self.last_tick.lock();
-        let elapsed = last.elapsed();
-        if elapsed < min_elapsed {
-            return;
-        }
-        let secs = elapsed.as_secs_f64().max(0.001);
-        let rx = self.rx.load(Ordering::Relaxed);
-        let tx = self.tx.load(Ordering::Relaxed);
-        let prev_rx = self.last_rx.swap(rx, Ordering::Relaxed);
-        let prev_tx = self.last_tx.swap(tx, Ordering::Relaxed);
-        self.rx_rate.store(
-            ((rx.saturating_sub(prev_rx) as f64) / secs) as u64,
-            Ordering::Relaxed,
-        );
-        self.tx_rate.store(
-            ((tx.saturating_sub(prev_tx) as f64) / secs) as u64,
-            Ordering::Relaxed,
-        );
-        *last = Instant::now();
-    }
-}
-
 #[derive(Debug)]
 struct LinkConnection {
     info: LinkInfo,
@@ -141,21 +85,8 @@ struct LinkConnection {
     task: JoinHandle<()>,
 }
 
-/// Snapshot of a connection and its counters.
-#[derive(Debug, Clone)]
-pub struct LinkSummary {
-    pub info: LinkInfo,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub rx_rate: u64,
-    pub tx_rate: u64,
-    pub alive: bool,
-    pub rtt_us: u64,
-}
-
 /// Active link connection state.
 struct LinkState {
-    uri: String,
     link_type: LinkType,
     protocol: String,
     conn: Option<LinkConnection>,
@@ -298,7 +229,6 @@ impl Links {
         {
             let mut map = self.links.write();
             map.entry(uri.clone()).or_insert_with(|| LinkState {
-                uri: uri.clone(),
                 link_type: LinkType::Persistent,
                 protocol: endpoint.url.scheme().to_owned(),
                 conn: None,
@@ -362,126 +292,6 @@ impl Links {
         }
 
         Ok(false)
-    }
-
-    /// Get information about all tracked links, including down persistent peers.
-    pub fn get_links(&self) -> Vec<LinkSummary> {
-        let links = self.links.read();
-        let total = links.len();
-        let summaries: Vec<LinkSummary> = links
-            .values()
-            .filter_map(|state| {
-                if let Some(c) = state.conn.as_ref() {
-                    c.metrics.tick_rates(Duration::from_secs(1));
-                    let mut info = c.info.clone();
-                    if info.last_error.is_none() {
-                        info.last_error = state.last_error.clone();
-                        info.last_error_time = state.last_error_time;
-                    }
-                    Some(LinkSummary {
-                        info,
-                        rx_bytes: c.metrics.rx.load(Ordering::Relaxed),
-                        tx_bytes: c.metrics.tx.load(Ordering::Relaxed),
-                        rx_rate: c.metrics.rx_rate.load(Ordering::Relaxed),
-                        tx_rate: c.metrics.tx_rate.load(Ordering::Relaxed),
-                        alive: c.metrics.alive.load(Ordering::Relaxed),
-                        rtt_us: c.metrics.rtt_us.load(Ordering::Relaxed),
-                    })
-                } else if state.link_type == LinkType::Persistent {
-                    Some(down_persistent_summary(state))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        debug!(
-            total_stored = total,
-            returned = summaries.len(),
-            "get_links() called"
-        );
-
-        summaries
-    }
-
-    /// Count active connections.
-    pub fn connection_count(&self) -> usize {
-        let links = self.links.read();
-        links.values().filter(|state| state.conn.is_some()).count()
-    }
-
-    /// Update the RTT measurement for a connection identified by peer key and port.
-    pub fn update_rtt(&self, key: &PublicKey, port: PeerPort, rtt: Duration) {
-        let rtt_us = rtt.as_micros() as u64;
-        let links = self.links.read();
-
-        // Prefer matching by both key and port for uniqueness.
-        for state in links.values() {
-            if let Some(conn) = &state.conn {
-                if conn.info.remote_key == *key && conn.info.peer_port == port {
-                    conn.metrics.rtt_us.store(rtt_us, Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-
-        // Fallback: update first link matching the key if port lookup failed.
-        for state in links.values() {
-            if let Some(conn) = &state.conn {
-                if conn.info.remote_key == *key {
-                    conn.metrics.rtt_us.store(rtt_us, Ordering::Relaxed);
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Add RX/TX bytes on live links (tests and rate-tick proof).
-    pub fn add_test_bytes(&self, rx: u64, tx: u64) {
-        let links = self.links.read();
-        for state in links.values() {
-            if let Some(c) = &state.conn {
-                c.metrics.rx.fetch_add(rx, Ordering::Relaxed);
-                c.metrics.tx.fetch_add(tx, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Force a rate tick ignoring the 1s minimum (tests).
-    pub fn force_tick_rates(&self) {
-        let links = self.links.read();
-        for state in links.values() {
-            if let Some(c) = &state.conn {
-                c.metrics.tick_rates(Duration::from_millis(0));
-            }
-        }
-    }
-}
-
-fn down_persistent_summary(state: &LinkState) -> LinkSummary {
-    let dummy = SocketAddr::from(([0, 0, 0, 0], 0));
-    LinkSummary {
-        info: LinkInfo {
-            uri: state.uri.clone(),
-            remote_key: PublicKey::from([0u8; 32]),
-            remote_addr_v6: String::new(),
-            remote_addr: dummy,
-            local_addr: dummy,
-            peer_port: 0,
-            link_type: state.link_type,
-            protocol: state.protocol.clone(),
-            outbound: true,
-            priority: 0,
-            established: Instant::now(),
-            last_error: state.last_error.clone(),
-            last_error_time: state.last_error_time,
-        },
-        rx_bytes: 0,
-        tx_bytes: 0,
-        rx_rate: 0,
-        tx_rate: 0,
-        alive: false,
-        rtt_us: 0,
     }
 }
 
