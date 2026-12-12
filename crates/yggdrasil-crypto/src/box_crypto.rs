@@ -146,10 +146,8 @@ impl Default for BoxShared {
 
 impl BoxShared {
     /// Compute the shared secret between a public and private key.
-    /// This matches the NaCl box precompute: X25519 DH followed by HSalsa20.
-    ///
-    /// Corresponds to crypto_box_beforenm in NaCl spec:
-    /// https://nacl.cr.yp.to/box.html
+    /// Use X25519 followed by HSalsa20 as in
+    /// [NaCl's `crypto_box_beforenm`](https://nacl.cr.yp.to/box.html).
     pub fn new(their_public: &BoxPub, my_private: &BoxPriv) -> Self {
         use x25519_dalek::{PublicKey, StaticSecret};
 
