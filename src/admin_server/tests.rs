@@ -286,8 +286,8 @@ async fn debug_remote_get_self_peers_tree_use_session_proto() {
     let (server, core) = server_with_core();
     core.set_debug_sources(
         Arc::new(|| serde_json::json!({"key": "local", "routing_entries": "1"})),
-        Arc::new(|| Vec::new()),
-        Arc::new(|| Vec::new()),
+        Arc::new(Vec::new),
+        Arc::new(Vec::new),
     );
     let remote_key = yggdrasil_types::PrivateKey::generate().public_key();
     let core_cb = Arc::clone(&core);

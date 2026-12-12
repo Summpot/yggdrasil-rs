@@ -173,7 +173,7 @@ impl VersionMetadata {
         reader.read_exact(&mut header).await?;
 
         trace!(
-            header_hex = %hex::encode(&header),
+            header_hex = %hex::encode(header),
             "Received handshake header"
         );
 
@@ -287,7 +287,7 @@ pub async fn perform_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     );
 
     // Create our metadata
-    let our_metadata = VersionMetadata::with_key(our_public_key.clone(), priority);
+    let our_metadata = VersionMetadata::with_key(our_public_key, priority);
 
     // Encode and send our metadata
     let our_bytes = our_metadata.encode(our_private_key, password)?;
