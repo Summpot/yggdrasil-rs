@@ -22,11 +22,7 @@ pub struct Router {
     private_key: PrivateKey,
     /// Our public key
     public_key: PublicKey,
-    /// Configuration
-    #[allow(dead_code)]
-    config: RouterConfig,
     /// Callbacks
-    #[allow(dead_code)]
     callbacks: Arc<dyn RouterCallbacks>,
     /// Peer manager
     peers: PeerManager,
@@ -36,22 +32,12 @@ pub struct Router {
     pathfinder: Pathfinder,
     /// Router info by public key
     infos: HashMap<PublicKey, RouterInfo>,
-    /// Peer ancestry info
-    ancestries: HashMap<PublicKey, Vec<PublicKey>>,
-    /// Cached root and path for a destination
-    path_cache: HashMap<PublicKey, (PublicKey, Vec<PeerPort>)>,
     /// Pending signature requests
     requests: HashMap<PublicKey, RouterSigReq>,
     /// Received signature responses
     responses: HashMap<PublicKey, RouterSigRes>,
-    /// Response sequence tracking
-    res_seqs: HashMap<PublicKey, u64>,
-    /// Response sequence counter
-    res_seq_ctr: u64,
     /// What we've sent to each peer
     sent: HashMap<PublicKey, HashSet<PublicKey>>,
-    /// Whether we need to refresh our info
-    refresh: bool,
     /// Whether we should try to become root (stage 1)
     do_root1: bool,
     /// Whether we should try to become root (stage 2)
@@ -79,20 +65,14 @@ impl Router {
         Self {
             private_key,
             public_key,
-            config: config.clone(),
             callbacks,
             peers: PeerManager::new(),
             blooms,
             pathfinder: Pathfinder::new(config),
             infos: HashMap::new(),
-            ancestries: HashMap::new(),
-            path_cache: HashMap::new(),
             requests: HashMap::new(),
             responses: HashMap::new(),
-            res_seqs: HashMap::new(),
-            res_seq_ctr: 0,
             sent: HashMap::new(),
-            refresh: false,
             do_root1: false,
             do_root2: true, // Start by trying to become root
             pending_blooms: Vec::new(),
@@ -124,7 +104,7 @@ impl Router {
 
         // Create and send a signature request
         let req = self.new_sig_req();
-        self.requests.insert(key, req.clone());
+        self.requests.insert(key, req);
 
         info
     }
@@ -148,7 +128,6 @@ impl Router {
     }
 
     /// Record that we sent a lookup (throttling) for the given destination.
-    #[allow(dead_code)]
     pub fn mark_lookup_sent(&mut self, dest: PublicKey) {
         let xform = self.transform_key(&dest);
         self.pathfinder.mark_lookup_sent_for(dest, xform);
@@ -208,9 +187,6 @@ impl Router {
         self.sent.remove(key);
         self.requests.remove(key);
         self.responses.remove(key);
-        self.res_seqs.remove(key);
-        self.ancestries.remove(key);
-        self.path_cache.remove(key);
         self.blooms.remove_peer(key);
         self.pending_blooms.retain(|(peer, _)| peer != key);
     }
@@ -256,34 +232,12 @@ impl Router {
     }
 
     /// Handle a signature response from a peer.
-    pub fn handle_sig_response(
-        &mut self,
-        peer_key: &PublicKey,
-        res: &RouterSigRes,
-        rtt: Duration,
-    ) {
-        // Verify the response matches our request
-        if let Some(req) = self.requests.get(peer_key) {
-            if res.req == *req {
-                // Check the signature
-                if res.check(&self.public_key, peer_key) {
-                    // Track the response
-                    self.res_seq_ctr += 1;
-                    self.res_seqs.insert(*peer_key, self.res_seq_ctr);
-                    self.responses.insert(*peer_key, res.clone());
-
-                    // Update latency for all connections to this peer
-                    if let Some(peers) = self.peers.get_by_key(peer_key) {
-                        let ports: Vec<_> = peers.keys().copied().collect();
-                        for port in ports {
-                            if let Some(info) = self.peers.get_mut(peer_key, port) {
-                                info.update_latency(rtt);
-                            }
-                        }
-                    }
-                }
-            }
+    pub fn handle_sig_response(&mut self, peer_key: &PublicKey, res: &RouterSigRes, rtt: Duration) {
+        if self.requests.get(peer_key) != Some(&res.req) || !res.check(&self.public_key, peer_key) {
+            return;
         }
+        self.responses.insert(*peer_key, res.clone());
+        self.peers.update_latency(peer_key, rtt);
     }
 
     /// Handle a router announcement.
@@ -324,7 +278,6 @@ impl Router {
         for sent in self.sent.values_mut() {
             sent.remove(&ann.key);
         }
-        self.path_cache.clear();
 
         // Store the info
         self.infos.insert(ann.key, info);
@@ -391,10 +344,6 @@ impl Router {
     /// A failed walk (loop or incomplete ancestry) returns `(dest, empty path)`,
     /// matching ironwood. Coordinates from a failed walk are not comparable.
     pub fn get_root_and_path(&self, dest: &PublicKey) -> (PublicKey, Vec<PeerPort>) {
-        if let Some(cached) = self.path_cache.get(dest) {
-            return cached.clone();
-        }
-
         let mut ports = Vec::new();
         let mut visited = HashSet::new();
         let mut next = *dest;
@@ -628,8 +577,6 @@ impl Router {
     /// Perform maintenance tasks.
     pub fn do_maintenance(&mut self) {
         self.do_root2 = self.do_root2 || self.do_root1;
-        self.path_cache.clear();
-        self.update_ancestries();
         self.fix();
         self.bloom_maintenance();
 
@@ -732,14 +679,6 @@ impl Router {
         self.pathfinder.install_path(dest, path, seq);
     }
 
-    /// Update ancestry cache.
-    fn update_ancestries(&mut self) {
-        for key in self.peers.iter().map(|(k, _)| *k).collect::<Vec<_>>() {
-            let ancestry = self.get_ancestry(&key);
-            self.ancestries.insert(key, ancestry);
-        }
-    }
-
     /// Fix our routing state (select parent, become root if needed).
     fn fix(&mut self) {
         let mut best_root = self.public_key;
@@ -773,8 +712,7 @@ impl Router {
         }
 
         // Check if any peer offers a better root/parent.
-        let responses: Vec<PublicKey> = self.responses.keys().copied().collect();
-        for pk in responses {
+        for &pk in self.responses.keys() {
             if !self.infos.contains_key(&pk) {
                 continue;
             }
@@ -814,9 +752,7 @@ impl Router {
                 .get(&self.public_key)
                 .map(|i| i.parent)
                 .unwrap_or(self.public_key);
-            if (self.refresh && cost.saturating_mul(2) < best_cost)
-                || (best_parent != current_parent && cost < best_cost)
-            {
+            if best_parent != current_parent && cost < best_cost {
                 best_root = peer_root;
                 best_parent = pk;
                 best_cost = cost;
@@ -830,12 +766,11 @@ impl Router {
             .map(|i| i.parent)
             .unwrap_or(self.public_key);
 
-        if self.refresh || self.do_root1 || self.do_root2 || current_parent != best_parent {
+        if self.do_root1 || self.do_root2 || current_parent != best_parent {
             if best_root != self.public_key {
                 // Try to use the response from best_parent
                 if let Some(res) = self.responses.get(&best_parent).cloned() {
                     if self.use_response(&best_parent, &res) {
-                        self.refresh = false;
                         self.do_root1 = false;
                         self.do_root2 = false;
                         self.send_requests();
@@ -844,7 +779,6 @@ impl Router {
             } else if self.do_root2 {
                 // Become root
                 if self.become_root() {
-                    self.refresh = false;
                     self.do_root1 = false;
                     self.do_root2 = false;
                     self.send_requests();
@@ -871,11 +805,10 @@ impl Router {
             return false;
         }
 
-        // Clear sent tracking and cache
+        // Clear sent tracking
         for sent in self.sent.values_mut() {
             sent.remove(&self.public_key);
         }
-        self.path_cache.clear();
 
         self.infos.insert(self.public_key, info);
         true
@@ -885,11 +818,9 @@ impl Router {
     fn send_requests(&mut self) {
         self.requests.clear();
         self.responses.clear();
-        self.res_seqs.clear();
-        self.res_seq_ctr = 0;
 
         let req = self.new_sig_req();
-        for key in self.peers.iter().map(|(k, _)| *k).collect::<Vec<_>>() {
+        for (&key, _) in self.peers.iter() {
             self.requests.insert(key, req.clone());
         }
     }
@@ -970,6 +901,48 @@ mod tests {
     }
 
     #[test]
+    fn only_authenticated_responses_for_the_pending_request_update_all_peer_links() {
+        let local = PrivateKey::generate();
+        let remote = PrivateKey::generate();
+        let peer = remote.public_key();
+        let mut router = Router::new(local, RouterConfig::default(), Arc::new(DefaultCallbacks));
+        let other = PrivateKey::generate().public_key();
+        router.add_peer_with_port(other, 3, 0);
+        router.add_peer_with_port(peer, 1, 0);
+        router.add_peer_with_port(peer, 2, 0);
+        let (_, req) = router
+            .pending_requests()
+            .into_iter()
+            .find(|(key, _)| *key == peer)
+            .unwrap();
+        let rtt = Duration::from_millis(9);
+
+        let wrong_nonce = RouterSigReq::new(req.seq, req.nonce ^ 1);
+        let stale = RouterSigRes::signed(wrong_nonce, 4, router.public_key(), &remote);
+        let forged =
+            RouterSigRes::signed(req.clone(), 4, router.public_key(), &PrivateKey::generate());
+        for rejected in [stale, forged] {
+            router.handle_sig_response(&peer, &rejected, rtt);
+            for port in 1..=3 {
+                assert_eq!(
+                    router.peers.get_by_port(port).unwrap().latency,
+                    crate::UNKNOWN_LATENCY
+                );
+            }
+        }
+
+        let valid = RouterSigRes::signed(req, 4, router.public_key(), &remote);
+        router.handle_sig_response(&peer, &valid, rtt);
+        for port in 1..=2 {
+            assert_eq!(router.peers.get_by_port(port).unwrap().latency, rtt * 2);
+        }
+        assert_eq!(
+            router.peers.get_by_port(3).unwrap().latency,
+            crate::UNKNOWN_LATENCY
+        );
+    }
+
+    #[test]
     fn test_get_dist_rejects_incomplete_ancestry() {
         let key = PrivateKey::generate();
         let config = RouterConfig::default();
@@ -1034,11 +1007,13 @@ mod tests {
         crate::bloom::WireBloom::from_bloom(&empty)
             .wire_encode(&mut empty_encoded)
             .unwrap();
-        router
-            .handle_inbound_bloom(&peer, &empty_encoded)
-            .unwrap();
+        router.handle_inbound_bloom(&peer, &empty_encoded).unwrap();
         assert!(!router.bloom_should_forward(&peer, &dest));
-        assert!(router.multicast_peers_for(&router.public_key, &dest).is_empty());
+        assert!(
+            router
+                .multicast_peers_for(&router.public_key, &dest)
+                .is_empty()
+        );
     }
 
     #[test]

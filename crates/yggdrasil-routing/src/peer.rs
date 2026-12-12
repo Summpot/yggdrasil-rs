@@ -173,6 +173,15 @@ impl PeerManager {
         true
     }
 
+    /// Signature responses authenticate a peer key, not an individual port.
+    pub(crate) fn update_latency(&mut self, key: &PublicKey, rtt: Duration) {
+        if let Some(connections) = self.peers.get_mut(key) {
+            for info in connections.values_mut() {
+                info.update_latency(rtt);
+            }
+        }
+    }
+
     /// Get peer info by key.
     pub fn get_by_key(&self, key: &PublicKey) -> Option<&HashMap<PeerPort, PeerInfo>> {
         self.peers.get(key)
