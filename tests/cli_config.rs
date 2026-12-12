@@ -177,3 +177,24 @@ fn generated_configs_are_readable_in_both_modes() {
         assert!(config.admin_listen.is_empty());
     }
 }
+
+#[test]
+fn an_invalid_nonempty_allowlist_cannot_start_an_unrestricted_listener() {
+    // An invalid admin port bounds the test even if validation is moved too late.
+    let input = json!({
+        "PrivateKey": KEY, "AllowedPublicKeys": ["bad-key", "01"],
+        "MulticastInterfaces": [], "IfName": "none", "AdminListen": "tcp://127.0.0.1:99999"
+    });
+    for args in [["run", "--stdin"], ["compat", "-useconf"]] {
+        let result = run(&args, &input.to_string());
+        assert_eq!(result.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("AllowedPublicKeys"));
+        assert!(!String::from_utf8_lossy(&result.stdout).contains("Starting Yggdrasil"));
+    }
+
+    // Editing or normalizing an existing file must still round-trip its data.
+    let normalized = run(&["normalize-config", "--json"], &input.to_string());
+    assert!(normalized.status.success());
+    let body: serde_json::Value = serde_json::from_slice(&normalized.stdout).unwrap();
+    assert_eq!(body["AllowedPublicKeys"], input["AllowedPublicKeys"]);
+}

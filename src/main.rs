@@ -159,6 +159,7 @@ async fn run_daemon(config: NodeConfig) -> Result<()> {
 
     // Create the core
     let core = Arc::new(Core::new(&config)?);
+    let allowed_keys = config.allowed_peer_keys()?;
 
     tracing::info!(
         address = %core.address(),
@@ -192,7 +193,7 @@ async fn run_daemon(config: NodeConfig) -> Result<()> {
     let routing = Arc::new(RoutingRuntime::new(Arc::clone(&core)));
 
     // Start links manager
-    let links_result = start_links(&config, Arc::clone(&routing)).await?;
+    let links_result = start_links(&config, Arc::clone(&routing), allowed_keys).await?;
     let (links, peer_registry, incoming_rx) = match links_result {
         Some((l, r, rx)) => (Some(l), Some(r), Some(rx)),
         None => (None, None, None),
@@ -355,8 +356,9 @@ async fn run_daemon(config: NodeConfig) -> Result<()> {
 async fn start_links(
     config: &NodeConfig,
     routing: Arc<RoutingRuntime>,
+    allowed_keys: Vec<yggdrasil_types::PublicKey>,
 ) -> Result<Option<(Arc<Links>, PeerRegistry, mpsc::UnboundedReceiver<Vec<u8>>)>> {
-    let private_key = config.get_private_key()?;
+    let private_key = routing.core().private_key().clone();
     let (links, mut event_rx) = Links::new(private_key);
     let links = Arc::new(links);
 
@@ -366,16 +368,6 @@ async fn start_links(
         return Ok(None);
     }
 
-    // Set allowed public keys if configured
-    let allowed_keys: Vec<_> = config
-        .allowed_public_keys
-        .iter()
-        .filter_map(|hex_key| {
-            hex::decode(hex_key)
-                .ok()
-                .and_then(|bytes| yggdrasil_types::PublicKey::from_bytes(&bytes).ok())
-        })
-        .collect();
     links.set_allowed_keys(allowed_keys);
 
     tracing::info!("Links manager started");
