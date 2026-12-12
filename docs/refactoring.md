@@ -170,7 +170,21 @@ Use Rust 1.100.1 and the checked-in lockfile for comparisons.
   after simplifying Murmur3. Keep 18 vectors in the Rust suite.
 - [x] Avoid allocating a set on every IPv6 destination lookup. Exercise
   collisions, peer retirement and partial-key fallback.
-- [ ] Review build matrices, container identity and release consumers.
+- [x] Derive 8 artifact names, 8 archives and 6 native test targets from
+  the build list. All consumed fields match the old matrices. Remove
+  stale Steam exclusions. Fail on missing binaries or failed tests.
+- [x] Restrict new default Unix service configs at creation. An install
+  simulation with umask 022 exposed mode 0644 before. With 022 and 000
+  the new mode is 0600. Do not chmod existing files. With --username the
+  installer may differ from the service account. Keep the current umask
+  and ACL policy pending an ownership decision. Provision a private file
+  readable by the intended account before installing in that case.
+- [x] Generate a container identity only at startup. Use a complete file
+  and an exclusive link. Eight concurrent starts shared one identity.
+  Test this run's artifact before publishing debug tags. Both the prior
+  container test package and its test target were absent.
+- [ ] Review release input handling, archive and image consumers.
+- [ ] Review remaining lint diagnostics and high-risk runtime changes.
 - [ ] Recheck workspace, CLI, platform-specific coverage and public API.
 
 ## Routing checkpoint
@@ -191,6 +205,32 @@ measure network throughput.
 | Known IPv6 destination | `ade8bef` | 4.344 | 0.802 |
 | Unknown node address | `ade8bef` | 11.640 | 3.086 |
 
+## Linux integration checkpoint
+
+At `dae37a7`, a Debian user namespace ran two real daemons with separate
+network namespaces, virtual Ethernet and TUN devices. The temporary matrix
+covered TCP, TLS, WS, WSS, QUIC, Unix and multicast with and without a group
+password. Each connected pair exchanged nodeinfo and 12 IPv6 echoes in two
+directions, up to MTU 1500. All 624 echoes returned.
+
+| Listener / dialer | Data checks | Also stopped within limits |
+| --- | ---: | ---: |
+| Original / original | 12/14 | 3/14 |
+| Original / current | 14/14 | 14/14 |
+| Current / original | 12/14 | 10/14 |
+| Current / current | 14/14 | 14/14 |
+
+The original dialer failed on WS and WSS with a password and no explicit
+path. Adding a slash worked in all four reruns. The stop limits were 6 s
+per process and 10 s for its peer to observe a disconnect. With an old
+QUIC dialer, two longer reruns took about 62 s to detect the disconnect
+on both listener versions. The configured idle timeout is 60 s.
+
+Rerun with `python3 tests/linux_mesh.py --transport tcp` after
+`cargo build --locked` on Linux. All 14 current combinations passed with
+this script. Use `--dialer <binary>` to compare builds. No host route,
+external peer or privileged service is needed.
+
 ## Compatibility decisions
 
 The vendored Go code uses keyed BLAKE2b for non-empty peering passwords.
@@ -199,7 +239,10 @@ Keep Rust bytes stable pending a negotiated compatibility plan.
 
 Preserve the observed double `/64/64` suffix, distinct CLI precedence rules,
 permissive legacy PEM reader and existing peer admission policy. Changing these
-requires a compatibility decision. The Dockerfile and release instructions invoke
-`gen-conf` (the binary accepts `generate-config` and `genconf`). CI names absent
-Steam packages and a missing `yggdrasil-core` container target. Track packaging
-separately from local Rust test results.
+requires a compatibility decision.
+
+The old Dockerfile and release instructions used `gen-conf`, which exits 2.
+Generating a key during image build would reuse it across containers.
+The entrypoint and health command passed with real binaries and BusyBox in
+isolated filesystems. The Docker engine, image build, hosted CI and registry
+have not run locally.
