@@ -39,10 +39,6 @@ pub trait ListenerFactory: Send + Sync {
     async fn stop_listener(&self, interface: &str);
 }
 
-/// Default multicast group address for Yggdrasil.
-#[allow(dead_code)]
-pub const DEFAULT_GROUP_ADDR: &str = "[ff02::114]:9001";
-
 /// Errors that can occur during multicast operations.
 #[derive(Debug, thiserror::Error)]
 pub enum MulticastError {
@@ -219,20 +215,10 @@ impl Multicast {
         // Set socket options
         socket.set_reuse_address(true)?;
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
-            // On Unix, we use SO_REUSEADDR
-            use socket2::SockAddr;
             let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
-            socket.bind(&SockAddr::from(addr))?;
-        }
-
-        #[cfg(windows)]
-        {
-            // On Windows, set SO_REUSEADDR before binding
-            use socket2::SockAddr;
-            let addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, 0);
-            socket.bind(&SockAddr::from(addr))?;
+            socket.bind(&addr.into())?;
         }
 
         socket.set_nonblocking(true)?;

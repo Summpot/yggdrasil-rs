@@ -606,12 +606,8 @@ async fn start_multicast(
         return Ok(None);
     }
 
-    let mc_config = MulticastConfig {
-        interfaces,
-        group_addr: "[ff02::114]:9001".to_string(),
-    };
-
-    let (multicast, mut peer_rx) = Multicast::new(core.public_key().clone(), mc_config);
+    let mc_config = MulticastConfig::new(interfaces);
+    let (multicast, mut peer_rx) = Multicast::new(*core.public_key(), mc_config);
 
     let multicast = Arc::new(multicast);
 
