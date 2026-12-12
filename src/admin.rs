@@ -1,6 +1,6 @@
 //! Admin socket client for communicating with a running Yggdrasil node.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -8,6 +8,23 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+const CLIENT_TIMEOUT: Option<Duration> = Some(Duration::from_secs(30));
+
+/// Both ends accept plain TCP addresses as well as explicit schemes.
+pub(crate) enum Endpoint<'a> {
+    Tcp(&'a str),
+    Unix(&'a str),
+}
+
+impl<'a> Endpoint<'a> {
+    pub(crate) fn parse(address: &'a str) -> Self {
+        match address.strip_prefix("unix://") {
+            Some(path) => Self::Unix(path),
+            None => Self::Tcp(address.strip_prefix("tcp://").unwrap_or(address)),
+        }
+    }
+}
 
 /// Admin client errors.
 #[derive(Debug, Error)]
@@ -81,73 +98,39 @@ impl AdminClient {
         Ok(response)
     }
 
-    /// Send a raw JSON request and receive a raw JSON response.
     fn send_raw(&self, request: &str) -> Result<String, AdminError> {
-        if self.endpoint.starts_with("tcp://") {
-            self.send_tcp(request)
-        } else if self.endpoint.starts_with("unix://") {
+        match Endpoint::parse(&self.endpoint) {
+            Endpoint::Tcp(addr) => {
+                let stream = TcpStream::connect(addr).map_err(|e| {
+                    AdminError::Connection(format!("failed to connect to {addr}: {e}"))
+                })?;
+                stream.set_read_timeout(CLIENT_TIMEOUT)?;
+                stream.set_write_timeout(CLIENT_TIMEOUT)?;
+                exchange(stream, request)
+            }
             #[cfg(unix)]
-            {
-                self.send_unix(request)
+            Endpoint::Unix(path) => {
+                let stream = UnixStream::connect(path).map_err(|e| {
+                    AdminError::Connection(format!("failed to connect to {path}: {e}"))
+                })?;
+                stream.set_read_timeout(CLIENT_TIMEOUT)?;
+                stream.set_write_timeout(CLIENT_TIMEOUT)?;
+                exchange(stream, request)
             }
             #[cfg(not(unix))]
-            {
-                Err(AdminError::InvalidEndpoint(
-                    "Unix sockets are not supported on this platform".to_string(),
-                ))
-            }
-        } else {
-            // Assume TCP if no scheme
-            self.send_tcp(request)
+            Endpoint::Unix(_path) => Err(AdminError::InvalidEndpoint(
+                "Unix sockets are not supported on this platform".to_string(),
+            )),
         }
     }
+}
 
-    /// Send request over TCP.
-    fn send_tcp(&self, request: &str) -> Result<String, AdminError> {
-        let addr = self
-            .endpoint
-            .strip_prefix("tcp://")
-            .unwrap_or(&self.endpoint);
-
-        let mut stream = TcpStream::connect(addr)
-            .map_err(|e| AdminError::Connection(format!("failed to connect to {}: {}", addr, e)))?;
-
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-
-        writeln!(stream, "{}", request)?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream);
-        let mut response = String::new();
-        reader.read_line(&mut response)?;
-
-        Ok(response)
-    }
-
-    /// Send request over Unix socket.
-    #[cfg(unix)]
-    fn send_unix(&self, request: &str) -> Result<String, AdminError> {
-        let path = self
-            .endpoint
-            .strip_prefix("unix://")
-            .unwrap_or(&self.endpoint);
-
-        let mut stream = UnixStream::connect(path)
-            .map_err(|e| AdminError::Connection(format!("failed to connect to {}: {}", path, e)))?;
-
-        stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-
-        writeln!(stream, "{}", request)?;
-        stream.flush()?;
-
-        let mut reader = BufReader::new(stream);
-        let mut response = String::new();
-        reader.read_line(&mut response)?;
-
-        Ok(response)
-    }
+fn exchange(mut stream: impl Read + Write, request: &str) -> Result<String, AdminError> {
+    writeln!(stream, "{request}")?;
+    stream.flush()?;
+    let mut response = String::new();
+    BufReader::new(stream).read_line(&mut response)?;
+    Ok(response)
 }
 
 /// Response types for various admin commands.

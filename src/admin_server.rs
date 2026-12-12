@@ -2,26 +2,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use yggdrasil_link::Links;
 use yggdrasil_link::link::endpoint_for_log;
-
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
 
 use crate::Core;
 use crate::VERSION;
 use yggdrasil_routing::Router;
 
-const ADMIN_MAX_REQUEST_BYTES: usize = 1024 * 1024;
-const ADMIN_READ_TIMEOUT: Duration = Duration::from_secs(10);
+mod transport;
 
 /// Admin server errors.
 #[derive(Debug, Error)]
@@ -464,174 +457,6 @@ impl AdminServer {
         );
     }
 
-    /// Start the admin server.
-    pub async fn start(self: &Arc<Self>) -> Result<(), AdminServerError> {
-        {
-            let mut running = self.running.write();
-            if *running {
-                return Err(AdminServerError::AlreadyStarted);
-            }
-            *running = true;
-        }
-
-        // Parse the listen address
-        if self.listen_addr.is_empty() || self.listen_addr == "none" {
-            tracing::debug!("Admin socket disabled");
-            return Ok(());
-        }
-
-        let listen_addr = self.listen_addr.clone();
-
-        if listen_addr.starts_with("tcp://") {
-            let addr = listen_addr
-                .strip_prefix("tcp://")
-                .ok_or_else(|| AdminServerError::InvalidEndpoint(listen_addr.clone()))?;
-
-            let listener = TcpListener::bind(addr).await?;
-            tracing::info!(address = addr, "Admin socket listening on TCP");
-
-            let server = Arc::clone(self);
-            let mut shutdown_rx = self.shutdown_tx.subscribe();
-
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        result = listener.accept() => {
-                            match result {
-                                Ok((stream, addr)) => {
-                                    tracing::debug!(peer = %addr, "Admin connection accepted");
-                                    let server = Arc::clone(&server);
-                                    tokio::spawn(async move {
-                                        if let Err(e) = handle_tcp_connection(stream, server).await {
-                                            tracing::debug!(error = %e, "Admin connection error");
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "Failed to accept admin connection");
-                                }
-                            }
-                        }
-                        _ = shutdown_rx.recv() => {
-                            tracing::debug!("Admin server shutting down");
-                            break;
-                        }
-                    }
-                }
-            });
-        } else if listen_addr.starts_with("unix://") {
-            #[cfg(unix)]
-            {
-                let path = listen_addr
-                    .strip_prefix("unix://")
-                    .ok_or_else(|| AdminServerError::InvalidEndpoint(listen_addr.clone()))?;
-
-                // Clean up old socket if it exists
-                if std::path::Path::new(path).exists() {
-                    std::fs::remove_file(path)?;
-                }
-
-                // Create parent directory if needed
-                if let Some(parent) = std::path::Path::new(path).parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-
-                let listener = UnixListener::bind(path)?;
-                tracing::info!(path = path, "Admin socket listening on Unix socket");
-
-                let server = Arc::clone(self);
-                let mut shutdown_rx = self.shutdown_tx.subscribe();
-
-                tokio::spawn(async move {
-                    loop {
-                        tokio::select! {
-                            result = listener.accept() => {
-                                match result {
-                                    Ok((stream, _)) => {
-                                        tracing::debug!("Admin connection accepted");
-                                        let server = Arc::clone(&server);
-                                        tokio::spawn(async move {
-                                            if let Err(e) = handle_unix_connection(stream, server).await {
-                                                tracing::debug!(error = %e, "Admin connection error");
-                                            }
-                                        });
-                                    }
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "Failed to accept admin connection");
-                                    }
-                                }
-                            }
-                            _ = shutdown_rx.recv() => {
-                                tracing::debug!("Admin server shutting down");
-                                break;
-                            }
-                        }
-                    }
-                });
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(AdminServerError::InvalidEndpoint(
-                    "Unix sockets not supported on this platform".to_string(),
-                ));
-            }
-        } else {
-            // Assume plain TCP
-            let listener = TcpListener::bind(&listen_addr).await?;
-            tracing::info!(address = %listen_addr, "Admin socket listening on TCP");
-
-            let server = Arc::clone(self);
-            let mut shutdown_rx = self.shutdown_tx.subscribe();
-
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        result = listener.accept() => {
-                            match result {
-                                Ok((stream, addr)) => {
-                                    tracing::debug!(peer = %addr, "Admin connection accepted");
-                                    let server = Arc::clone(&server);
-                                    tokio::spawn(async move {
-                                        if let Err(e) = handle_tcp_connection(stream, server).await {
-                                            tracing::debug!(error = %e, "Admin connection error");
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "Failed to accept admin connection");
-                                }
-                            }
-                        }
-                        _ = shutdown_rx.recv() => {
-                            tracing::debug!("Admin server shutting down");
-                            break;
-                        }
-                    }
-                }
-            });
-        }
-
-        Ok(())
-    }
-
-    /// Stop the admin server.
-    pub async fn stop(&self) -> Result<(), AdminServerError> {
-        let mut running = self.running.write();
-        if !*running {
-            return Ok(());
-        }
-        *running = false;
-
-        let _ = self.shutdown_tx.send(());
-        tracing::info!("Admin server stopped");
-        Ok(())
-    }
-
-    /// Check if running.
-    pub fn is_running(&self) -> bool {
-        *self.running.read()
-    }
-
     /// Get a list of handlers for the list command.
     pub fn get_handler_list(&self) -> Vec<(String, String, Vec<String>)> {
         let handlers = self.handlers.read();
@@ -902,129 +727,6 @@ fn split_key_hexes(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
-async fn handle_tcp_connection(
-    stream: TcpStream,
-    server: Arc<AdminServer>,
-) -> Result<(), AdminServerError> {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let n = read_admin_line(&mut reader, &mut line).await?;
-        if n == 0 {
-            break; // Connection closed
-        }
-
-        let request: AdminRequest = match serde_json::from_str(&line) {
-            Ok(req) => req,
-            Err(e) => {
-                let response = AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(format!("Failed to parse request: {}", e)),
-                    request: AdminRequestEcho {
-                        request: String::new(),
-                        arguments: None,
-                    },
-                    response: None,
-                };
-                let response_json = serde_json::to_string(&response)?;
-                writer.write_all(response_json.as_bytes()).await?;
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
-                continue;
-            }
-        };
-
-        let keepalive = request.keepalive;
-        let response = server.handle_request(&request).await;
-        let response_json = serde_json::to_string(&response)?;
-        writer.write_all(response_json.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
-
-        if !keepalive {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn handle_unix_connection(
-    stream: UnixStream,
-    server: Arc<AdminServer>,
-) -> Result<(), AdminServerError> {
-    let (reader, mut writer) = stream.into_split();
-    let mut reader = BufReader::new(reader);
-    let mut line = String::new();
-
-    loop {
-        line.clear();
-        let n = read_admin_line(&mut reader, &mut line).await?;
-        if n == 0 {
-            break;
-        }
-
-        let request: AdminRequest = match serde_json::from_str(&line) {
-            Ok(req) => req,
-            Err(e) => {
-                let response = AdminResponse {
-                    status: "error".to_string(),
-                    error: Some(format!("Failed to parse request: {}", e)),
-                    request: AdminRequestEcho {
-                        request: String::new(),
-                        arguments: None,
-                    },
-                    response: None,
-                };
-                let response_json = serde_json::to_string(&response)?;
-                writer.write_all(response_json.as_bytes()).await?;
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
-                continue;
-            }
-        };
-
-        let keepalive = request.keepalive;
-        let response = server.handle_request(&request).await;
-        let response_json = serde_json::to_string(&response)?;
-        writer.write_all(response_json.as_bytes()).await?;
-        writer.write_all(b"\n").await?;
-        writer.flush().await?;
-
-        if !keepalive {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-async fn read_admin_line<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
-    line: &mut String,
-) -> Result<usize, AdminServerError> {
-    match tokio::time::timeout(ADMIN_READ_TIMEOUT, reader.read_line(line)).await {
-        Ok(Ok(n)) => {
-            if line.len() > ADMIN_MAX_REQUEST_BYTES {
-                return Err(AdminServerError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "admin request exceeds 1MB limit",
-                )));
-            }
-            Ok(n)
-        }
-        Ok(Err(e)) => Err(e.into()),
-        Err(_) => Err(AdminServerError::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "admin read timed out",
-        ))),
-    }
-}
-
 fn collect_peers(ctx: &AdminContext, sort: &str) -> Vec<serde_json::Value> {
     #[derive(Clone)]
     struct SortKey {
@@ -1145,6 +847,7 @@ fn collect_peers(ctx: &AdminContext, sort: &str) -> Vec<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use yggdrasil_types::PrivateKey;
 
     fn server_with_core() -> (AdminServer, Arc<crate::Core>) {
