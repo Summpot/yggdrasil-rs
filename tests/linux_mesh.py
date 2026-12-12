@@ -1,4 +1,7 @@
-"""Exercise real Linux TUN devices in two disposable network namespaces.
+"""Exercise real Linux TUN devices in disposable network namespaces.
+
+Use --relay to put two endpoints on separate networks with a third node
+forwarding between them. The relay must never join the traffic session.
 
 Run as an unprivileged user after cargo build --locked. Requires unshare,
 nsenter, ip, ping, unprivileged user namespaces and a usable /dev/net/tun.
@@ -34,7 +37,6 @@ def wait_for(label, predicate, timeout=15):
 class Node:
     def __init__(self, stack, directory, index, binary):
         self.binary = binary
-        self.addr = f"10.1.0.{index}"
         self.socket = f"unix://{directory}/{index}.sock"
         self.config = directory / f"{index}.conf"
         # Keep the namespace alive after shutdown so we can inspect its routes.
@@ -54,6 +56,15 @@ class Node:
     def multicast_interfaces(self):
         response = output(*self.ns, self.binary, "-e", self.socket, "raw", "getMulticastInterfaces")
         return json.loads(response)["multicast_interfaces"]
+
+    def has_interfaces(self, names, password_enabled):
+        snapshot = self.multicast_interfaces()
+        return (len(snapshot) == len(names)
+                and {item["name"] for item in snapshot} == names
+                and all(item["password"] is password_enabled for item in snapshot))
+
+    def sessions(self):
+        return {entry["key"] for entry in self.admin("get-sessions")["sessions"]}
 
     def routes(self):
         return output(*self.ns, "ip", "-6", "route")
@@ -94,54 +105,99 @@ class Node:
             raise AssertionError("TUN resources survived shutdown")
 
 
-def test_pair(options):
-    os.umask(0o077)
-    with ExitStack() as stack:
-        directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
-        left = Node(stack, directory, 1, options.binary)
-        right = Node(stack, directory, 2, options.dialer or options.binary)
-        output("ip", "link", "add", "eth0", "netns", left.pid, "type", "veth",
-               "peer", "name", "eth0", "netns", right.pid)
-        for node in (left, right):
-            output(*node.ns, "ip", "addr", "add", node.addr + "/24", "dev", "eth0")
-            output(*node.ns, "ip", "link", "set", "eth0", "up")
+def connect(server, client, index):
+    # Each endpoint has exactly one link to the server and no shared LAN.
+    interface = f"eth{index}"
+    network = f"10.{index + 1}.0"
+    output("ip", "link", "add", interface, "netns", server.pid, "type", "veth",
+           "peer", "name", "eth0", "netns", client.pid)
+    for node, device, host in [(server, interface, 1), (client, "eth0", 2)]:
+        output(*node.ns, "ip", "addr", "add", f"{network}.{host}/24", "dev", device)
+        output(*node.ns, "ip", "link", "set", device, "up")
+    return f"{network}.1"
 
-        password = "" if options.no_password else "test-group"
-        if options.transport == "multicast":
-            interfaces = [dict(Regex="^eth0$", Beacon=True, Listen=True, Password=password)]
-            for node in (left, right):
-                node.start(stack, MulticastInterfaces=interfaces)
-        else:
-            uri = f"{options.transport}://{left.addr}:12357"
+
+def start_nodes(stack, directory, options, server, clients):
+    addresses = [connect(server, client, i) for i, client in enumerate(clients)]
+    password = "" if options.no_password else "test-group"
+    if options.transport == "multicast":
+        interfaces = [dict(Regex="^eth[0-9]+$", Beacon=True, Listen=True, Password=password)]
+        for node in [server, *clients]:
+            node.start(stack, MulticastInterfaces=interfaces)
+    else:
+        listeners = []
+        for i, address in enumerate(addresses):
+            uri = f"{options.transport}://{address}:12357"
             if options.transport == "unix":
-                uri = f"unix://{directory}/peer.sock"
+                uri = f"unix://{directory}/peer-{i}.sock"
             if options.transport in ("ws", "wss"):
                 uri += "/"
             if password:
                 uri += "?password=" + password
-            left.start(stack, Listen=[uri])
+            listeners.append(uri)
+        server.start(stack, Listen=listeners)
+        for client, uri in zip(clients, listeners):
             if options.interface_peer:
-                right.start(stack, InterfacePeers={"eth0": [uri]})
+                client.start(stack, InterfacePeers={"eth0": [uri]})
             else:
-                right.start(stack, Peers=[uri])
+                client.start(stack, Peers=[uri])
 
-        wait_for("Peering", lambda: left.peered(right) and right.peered(left), timeout=35)
-        if options.transport == "multicast":
-            # A link-local address can become available after the daemon starts.
-            for node in (left, right):
-                interfaces = node.multicast_interfaces()
-                if (len(interfaces) != 1 or interfaces[0]["name"] != "eth0"
-                        or interfaces[0]["password"] is not bool(password)):
-                    raise AssertionError("Unexpected multicast interface snapshot")
-        left.check(right)
-        right.check(left)
-        right.stop()
-        wait_for("Disconnect", lambda: not left.peered(right))
-        if options.transport == "multicast":
-            output(*left.ns, "ip", "link", "delete", "eth0")
-            wait_for("Multicast interface removal", lambda: left.multicast_interfaces() == [])
-        left.stop()
-    print(f"{options.transport} peering, IPv6, nodeinfo and route cleanup passed")
+    wait_for("Peering", lambda: all(server.peered(c) and c.peered(server) for c in clients),
+             timeout=35)
+    if options.transport == "multicast":
+        names = {f"eth{i}" for i in range(len(clients))}
+        if not server.has_interfaces(names, bool(password)) or not all(
+                client.has_interfaces({"eth0"}, bool(password)) for client in clients):
+            raise AssertionError("Unexpected multicast interface snapshot")
+
+
+def check_relay(server, left, right):
+    nodes = (left, server, right)
+    keys = {node.identity["key"] for node in nodes}
+    wait_for("Tree convergence", lambda: all(
+        {entry["key"] for entry in node.admin("get-tree")["tree"]} == keys for node in nodes
+    ))
+    if left.peered(right) or right.peered(left):
+        raise AssertionError("Unexpected direct connection between endpoints")
+    left.check(right)
+    right.check(left)
+    if server.sessions():
+        raise AssertionError("Relay established a traffic session")
+    for node, remote in [(left, right), (right, left)]:
+        if node.sessions() != {remote.identity["key"]}:
+            raise AssertionError("Unexpected traffic session on an endpoint")
+
+
+def test_mesh(options):
+    os.umask(0o077)
+    with ExitStack() as stack:
+        directory = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        server = Node(stack, directory, 1, options.binary)
+        count = 2 if options.relay else 1
+        clients = [Node(stack, directory, i + 2, options.dialer or options.binary)
+                   for i in range(count)]
+        start_nodes(stack, directory, options, server, clients)
+        if options.relay:
+            check_relay(server, *clients)
+        else:
+            server.check(clients[0])
+            clients[0].check(server)
+
+        for i, client in enumerate(clients):
+            client.stop()
+            wait_for("Disconnect", lambda: not server.peered(client))
+            if options.transport == "multicast":
+                output(*server.ns, "ip", "link", "delete", f"eth{i}")
+                remaining = {f"eth{j}" for j in range(i + 1, count)}
+                wait_for("Multicast interface removal", lambda: server.has_interfaces(
+                    remaining, not options.no_password
+                ))
+            for other in clients[i + 1:]:
+                if not server.peered(other) or not other.peered(server):
+                    raise AssertionError("An independent peer disconnected during teardown")
+        server.stop()
+    mode = " relayed" if options.relay else ""
+    print(f"{options.transport}{mode} peering, IPv6, nodeinfo and route cleanup passed")
 
 
 if __name__ == "__main__":
@@ -150,6 +206,8 @@ if __name__ == "__main__":
     parser.add_argument("--dialer", help="Optional second build for interoperability checks")
     parser.add_argument("--transport", default="tcp",
                         choices=["tcp", "tls", "ws", "wss", "quic", "unix", "multicast"])
+    parser.add_argument("--relay", action="store_true",
+                        help="Verify end-to-end traffic across a third node")
     parser.add_argument("--no-password", action="store_true", help="Omit the peering password")
     parser.add_argument("--interface-peer", action="store_true",
                         help="Dial the peer through InterfacePeers on the private eth0 device")
@@ -163,4 +221,4 @@ if __name__ == "__main__":
     mapping = Path("/proc/self/uid_map").read_text().split()
     if len(mapping) != 3 or mapping[1] == "0" or mapping[2] != "1":
         sys.exit("Run as an unprivileged user")
-    test_pair(args)
+    test_mesh(args)
