@@ -1,26 +1,17 @@
 FROM alpine:latest
 
-ARG TARGETARCH
-
 RUN apk add --no-cache \
     ca-certificates \
     iproute2 \
     iptables
 
-COPY binaries/yggdrasil /usr/local/bin/yggdrasil
-
-RUN chmod +x /usr/local/bin/yggdrasil
-
-RUN mkdir -p /etc/yggdrasil
-
-RUN yggdrasil gen-conf > /etc/yggdrasil/yggdrasil.conf
+COPY --chmod=0755 binaries/yggdrasil /usr/local/bin/yggdrasil
+COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/yggdrasil-entrypoint
 
 WORKDIR /etc/yggdrasil
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD yggdrasil get-self || exit 1
+    CMD yggdrasil --endpoint "${YGGDRASIL_ADMIN_ENDPOINT:-unix:///var/run/yggdrasil.sock}" get-self >/dev/null || exit 1
 
-ENTRYPOINT ["yggdrasil"]
+ENTRYPOINT ["/usr/local/bin/yggdrasil-entrypoint"]
 CMD ["run", "--config", "/etc/yggdrasil/yggdrasil.conf"]
-
-
