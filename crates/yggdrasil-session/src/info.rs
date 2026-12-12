@@ -162,7 +162,7 @@ impl SessionInfo {
         self.send_pub = std::mem::replace(&mut self.next_pub, next_pub);
         let send_priv = std::mem::replace(&mut self.next_priv, next_priv);
         self.recv_priv = std::mem::replace(&mut self.send_priv, send_priv);
-        self.local_key_seq += 1;
+        self.local_key_seq = self.local_key_seq.wrapping_add(1);
         self.fix_shared(recv_nonce, send_nonce);
     }
 
@@ -211,9 +211,11 @@ impl SessionInfo {
         let local_key_seq = chop_varint(&mut encrypted).ok_or(DecryptError::VarintError)?;
         let nonce = chop_varint(&mut encrypted).ok_or(DecryptError::VarintError)?;
 
+        // Key counters are unsigned wire values. A header at the boundary
+        // must still pass nonce and authentication checks before any rotation.
         let from_current = remote_key_seq == self.remote_key_seq;
-        let from_next = remote_key_seq == self.remote_key_seq + 1;
-        let to_recv = local_key_seq + 1 == self.local_key_seq;
+        let from_next = remote_key_seq == self.remote_key_seq.wrapping_add(1);
+        let to_recv = local_key_seq.wrapping_add(1) == self.local_key_seq;
         let to_send = local_key_seq == self.local_key_seq;
 
         let (shared_key, should_rotate) = match (from_current, from_next, to_recv, to_send) {
@@ -296,7 +298,7 @@ impl SessionInfo {
         // Rotate their keys
         self.current = self.next;
         self.next = inner_key;
-        self.remote_key_seq += 1;
+        self.remote_key_seq = self.remote_key_seq.wrapping_add(1);
 
         self.advance_local_keys(nonce, 0);
         self.rotated = Some(Instant::now());
@@ -386,6 +388,38 @@ mod tests {
         assert_eq!(info.remote_key_seq, 1);
         assert_eq!((info.recv_nonce, info.send_nonce), (23, 0));
         assert!(!info.should_rotate());
+    }
+
+    #[test]
+    fn key_sequences_wrap_only_after_authentication() {
+        let mut info = session();
+        info.local_key_seq = u64::MAX;
+        info.remote_key_seq = u64::MAX;
+        let mut frame = vec![SessionType::Traffic as u8];
+        encode_varint(&mut frame, 0); // remote next
+        encode_varint(&mut frame, u64::MAX); // local send
+        encode_varint(&mut frame, 1);
+        let (new_remote, _) = box_crypto::generate_keypair();
+        frame.extend(box_crypto::seal_after_precomputation(
+            new_remote.as_bytes(),
+            1,
+            &info.next_send_shared,
+        ));
+
+        let mut damaged = frame.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            info.decrypt_traffic(&damaged),
+            Err(DecryptError::DecryptionFailed)
+        );
+        assert_eq!(
+            (info.local_key_seq, info.remote_key_seq),
+            (u64::MAX, u64::MAX)
+        );
+        assert!(info.decrypt_traffic(&frame).unwrap().is_empty());
+        assert_eq!((info.local_key_seq, info.remote_key_seq), (0, 0));
+        assert_eq!(info.next, new_remote);
+        assert_eq!(info.decrypt_traffic(&frame), Err(DecryptError::NonceReplay));
     }
 
     #[test]
