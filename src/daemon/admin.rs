@@ -1,10 +1,8 @@
 //! Attach live daemon state to the admin commands and session debug replies.
-use crate::routing::RoutingRuntime;
 use anyhow::Result;
 use std::sync::Arc;
-use yggdrasil::{AdminServer, Core, MulticastInterfaceState, NodeConfig};
+use yggdrasil::{AdminServer, Core, MulticastInterfaceState, Node, NodeConfig};
 use yggdrasil_config::get_defaults;
-use yggdrasil_link::Links;
 use yggdrasil_multicast::Multicast;
 
 pub(super) async fn start(
@@ -27,20 +25,14 @@ pub(super) async fn start(
     Ok(Some(server))
 }
 
-pub(super) fn attach(
-    admin: &AdminServer,
-    routing: &Arc<RoutingRuntime>,
-    links: Option<&Arc<Links>>,
-) {
-    if let Some(links) = links {
-        admin.set_links(Arc::clone(links));
-    }
-    admin.set_router(routing.router());
-    let self_key = *routing.core().public_key();
-    let entries = routing.router();
-    let tree = routing.router();
-    let peers = links.map(Arc::downgrade);
-    routing.core().set_debug_sources(
+pub(super) fn attach(admin: &AdminServer, node: &Node) {
+    admin.set_links(Arc::clone(node.links()));
+    admin.set_router(node.router());
+    let self_key = *node.core().public_key();
+    let entries = node.router();
+    let tree = node.router();
+    let peers = Arc::downgrade(node.links());
+    node.core().set_debug_sources(
         Arc::new(move || {
             let count = entries.read().routing_entry_count();
             serde_json::json!({
@@ -50,8 +42,7 @@ pub(super) fn attach(
         }),
         Arc::new(move || {
             peers
-                .as_ref()
-                .and_then(|links| links.upgrade())
+                .upgrade()
                 .map(|links| {
                     links
                         .get_links()

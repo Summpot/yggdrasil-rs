@@ -136,6 +136,15 @@ fn a_late_ack_does_not_release_an_abandoned_message() {
     age_pending(&sender, &bob, true);
     sender.cleanup_pending();
     let frame = receiver.encrypt_ack(&alice, &ack).unwrap();
+    // No local keys survived expiry. Re-advertise only the newly generated
+    // keys, without releasing the abandoned message or responding twice.
+    assert!(matches!(
+        sender.handle_data(&bob, &frame),
+        HandleResult::SendAck {
+            buffered_data: None,
+            ..
+        }
+    ));
     assert!(matches!(
         sender.handle_data(&bob, &frame),
         HandleResult::Ignored

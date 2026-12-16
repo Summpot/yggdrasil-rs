@@ -158,3 +158,30 @@ fn address_resolution_preserves_announcement_peer_and_local_precedence() {
     subnet[..8].copy_from_slice(remote.subnet().as_bytes());
     assert_eq!(r.key_for_address(&Address::from_bytes(subnet)), None);
 }
+
+#[test]
+fn only_buffered_lookups_retry_and_maintenance_does_not_extend_their_lifetime() {
+    let mut router = router();
+    router.become_root();
+    let me = *router.public_key();
+    let dest = PublicKey::from([0x35; 32]);
+    let other = PublicKey::from([0x46; 32]);
+    let first = yggdrasil_wire::Traffic::new(me, dest, vec![1]);
+    router.begin_path_lookup(dest, Some(first)).unwrap();
+    router.begin_path_lookup(other, None).unwrap();
+    assert!(router.pending_path_lookups().is_empty());
+
+    for rumor in router.pathfinder.rumors.values_mut() {
+        rumor.send_time -= Duration::from_secs(2);
+    }
+    let sent = router.pathfinder.rumors[&dest].send_time;
+    let pending = router.pending_path_lookups();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].source, me);
+    assert_eq!(pending[0].dest, dest);
+    assert_eq!(router.pathfinder.rumors[&dest].send_time, sent);
+
+    router.pathfinder.rumors.get_mut(&dest).unwrap().send_time -= Duration::from_secs(60);
+    router.do_maintenance();
+    assert!(router.pending_path_lookups().is_empty());
+}

@@ -195,6 +195,10 @@ impl Core {
 
     /// Stop the core.
     pub async fn stop(&self) -> Result<(), CoreError> {
+        self.stop_now()
+    }
+
+    pub(crate) fn stop_now(&self) -> Result<(), CoreError> {
         let mut running = self.running.write();
         if !*running {
             return Err(CoreError::NotStarted);

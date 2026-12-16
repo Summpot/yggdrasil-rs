@@ -6,7 +6,6 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use network_interface::{NetworkInterface, NetworkInterfaceConfig};
 use parking_lot::{Mutex, RwLock};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -21,23 +20,7 @@ use yggdrasil_wire::peering::{compatible, peering_digest};
 use crate::advertisement::MulticastAdvertisement;
 use crate::config::MulticastConfig;
 
-/// Trait for creating TLS listeners.
-/// This allows the multicast module to create listeners without depending on yggdrasil-link.
-#[async_trait]
-pub trait ListenerFactory: Send + Sync {
-    /// Create a TLS listener on the given address.
-    /// Returns the actual port that was bound (may differ if port was 0).
-    async fn listen(
-        &self,
-        addr: SocketAddrV6,
-        interface: &str,
-        password: &[u8],
-        priority: u8,
-    ) -> Result<u16, Box<dyn std::error::Error + Send + Sync>>;
-
-    /// Stop the listener on the given interface.
-    async fn stop_listener(&self, interface: &str);
-}
+pub use yggdrasil_types::discovery::{ListenerFactory, PeerDiscoveredEvent};
 
 /// Errors that can occur during multicast operations.
 #[derive(Debug, thiserror::Error)]
@@ -84,32 +67,6 @@ impl std::fmt::Debug for MulticastInterface {
             .field("beacon", &self.beacon)
             .field("listen", &self.listen)
             .field("port", &self.port)
-            .field("priority", &self.priority)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Event emitted when a peer is discovered via multicast.
-#[derive(Clone)]
-pub struct PeerDiscoveredEvent {
-    /// The discovered peer's public key.
-    pub public_key: PublicKey,
-    /// The address to connect to.
-    pub addr: SocketAddr,
-    /// The interface on which the peer was discovered.
-    pub interface: String,
-    /// Priority of the interface.
-    pub priority: u8,
-    /// Password for the connection (if any).
-    pub password: String,
-}
-
-impl std::fmt::Debug for PeerDiscoveredEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PeerDiscoveredEvent")
-            .field("public_key", &self.public_key)
-            .field("addr", &self.addr)
-            .field("interface", &self.interface)
             .field("priority", &self.priority)
             .finish_non_exhaustive()
     }

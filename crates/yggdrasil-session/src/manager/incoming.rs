@@ -51,7 +51,7 @@ impl SessionManager {
     }
 
     pub(super) fn handle_init(&self, from: &PublicKey, init: &SessionInit) -> HandleResult {
-        self.with_session_for_init(from, init, |info, buffered_data| HandleResult::SendAck {
+        self.with_session_for_init(from, init, |info, buffered_data, _| HandleResult::SendAck {
             dest: *from,
             ack: info.create_ack(),
             buffered_data,
@@ -59,8 +59,17 @@ impl SessionManager {
     }
 
     fn handle_ack(&self, from: &PublicKey, ack: &SessionAck) -> HandleResult {
-        self.with_session_for_init(from, &ack.inner, |_, data| match data {
+        self.with_session_for_init(from, &ack.inner, |info, data, fresh_keys| match data {
             Some(data) => HandleResult::SendBuffered { dest: *from, data },
+            // After a restart the stateless Init used disposable keys. The
+            // first authenticated Ack installs fresh keys, which the remote
+            // must learn before its traffic can be decrypted. As in Ironwood,
+            // an Ack on an existing session never triggers another Ack.
+            None if fresh_keys => HandleResult::SendAck {
+                dest: *from,
+                ack: info.create_ack(),
+                buffered_data: None,
+            },
             None => HandleResult::Ignored,
         })
     }

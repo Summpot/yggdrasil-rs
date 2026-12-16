@@ -19,9 +19,8 @@ path = "src/lib.rs"
 [dependencies]
 yggdrasil-types.workspace = true
 yggdrasil-address.workspace = true
-yggdrasil-wire.workspace = true
+yggdrasil-node.workspace = true
 yggdrasil-routing.workspace = true
-yggdrasil-session.workspace = true
 yggdrasil-link.workspace = true
 yggdrasil-config.workspace = true
 yggdrasil-multicast.workspace = true
@@ -41,6 +40,9 @@ hex.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
 
+[dev-dependencies]
+yggdrasil-session.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Console"] }
 
@@ -58,6 +60,8 @@ members = [
     "crates/yggdrasil-config",
     "crates/yggdrasil-multicast",
     "crates/yggdrasil-tun",
+    "crates/yggdrasil-node",
+    "crates/yggdrasil-tcp",
 ]
 
 [workspace.package]
@@ -66,7 +70,7 @@ edition = "2024"
 authors = ["Yggdrasil Contributors"]
 license = "LGPL-3.0"
 repository = "https://github.com/yggdrasil-network/yggdrasil-go"
-rust-version = "1.85"
+rust-version = "1.91"
 
 [workspace.dependencies]
 # Internal crates
@@ -80,6 +84,7 @@ yggdrasil-link = { path = "crates/yggdrasil-link" }
 yggdrasil-config = { path = "crates/yggdrasil-config" }
 yggdrasil-multicast = { path = "crates/yggdrasil-multicast" }
 yggdrasil-tun = { path = "crates/yggdrasil-tun" }
+yggdrasil-node = { path = "crates/yggdrasil-node" }
 
 # Cryptography
 subtle = { version = "2.6", default-features = false }
@@ -111,6 +116,7 @@ rustls = { version = "0.23", default-features = false, features = [
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging"] }
 rcgen = "0.14"
 net-route = "0.4"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv6", "socket-tcp", "async"] }
 
 # Data structures
 bytes = "1.11"

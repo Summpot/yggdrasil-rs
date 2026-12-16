@@ -25,8 +25,9 @@ pub type DebugSelfFn = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
 /// Lists peer or tree public keys for debug replies.
 pub type DebugKeysFn = Arc<dyn Fn() -> Vec<PublicKey> + Send + Sync>;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum Query {
+/// A remote request type shared by the session protocol and admin handlers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Query {
     NodeInfo,
     DebugSelf,
     DebugPeers,

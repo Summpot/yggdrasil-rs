@@ -1,0 +1,24 @@
+[package]
+name = "yggdrasil-node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Embeddable Yggdrasil peer, routing and IPv6 packet runtime"
+
+[dependencies]
+yggdrasil-address.workspace = true
+yggdrasil-config.workspace = true
+yggdrasil-link.workspace = true
+yggdrasil-routing.workspace = true
+yggdrasil-session.workspace = true
+yggdrasil-types.workspace = true
+yggdrasil-wire.workspace = true
+futures.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing.workspace = true

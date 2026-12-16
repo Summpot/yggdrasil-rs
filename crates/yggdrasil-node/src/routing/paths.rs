@@ -32,6 +32,7 @@ impl RoutingRuntime {
         self.broadcast_lookup(&lookup, from);
 
         if let Some(path) = self_path.filter(|_| dest_xform == self_xform) {
+            trace!(hops = path.len(), "Answering path lookup");
             let info = Pathfinder::signed_info(path, self.core.private_key());
             self.forward_path_notify(PathNotify {
                 path: lookup.from,
@@ -65,6 +66,7 @@ impl RoutingRuntime {
             router.handle_path_notify(&notify)
         };
 
+        trace!(replay = cached.is_some(), "Received path notification");
         if let Some(mut traffic) = cached.map(|b| *b) {
             if traffic.path.is_empty() {
                 traffic.path = notify.info.path;
@@ -106,6 +108,15 @@ impl RoutingRuntime {
 
     pub(super) fn send_encrypted_payload(&self, dest: PublicKey, data: Vec<u8>) {
         let mut traffic = Traffic::new(*self.core.public_key(), dest, data);
+        // An authenticated direct link is usable even while both nodes still
+        // announce themselves as roots. Their empty coordinates would leave
+        // no closer hop and lose the first session ACK. A one-hop watermark
+        // also prevents a peer that routes before local delivery from relaying it.
+        if let Some(tx) = self.sender(&dest) {
+            traffic.watermark = 1;
+            delivery::best_effort(&tx, dest, &traffic);
+            return;
+        }
         let route = {
             let router = self.router.read();
             router
@@ -125,17 +136,8 @@ impl RoutingRuntime {
             return;
         }
 
-        // Keep the original for discovery. A directly connected destination
-        // also gets an immediate copy on the wire, after the lookup.
-        let direct = self
-            .sender(&dest)
-            .and_then(|tx| delivery::encode(&traffic).map(|packet| (tx, packet)));
         self.initiate_path_lookup(dest, Some(traffic));
-        if let Some((tx, packet)) = direct {
-            delivery::try_send(&tx, dest, packet);
-        } else {
-            debug!(dest = %hex::encode(&dest.as_bytes()[..8]), "No route to destination");
-        }
+        debug!(dest = %hex::encode(&dest.as_bytes()[..8]), "Waiting for route to destination");
     }
 
     pub(super) fn forward_traffic(&self, mut traffic: Traffic) {
@@ -161,11 +163,12 @@ impl RoutingRuntime {
 
     /// Bloom-multicast a PathLookup: only on-tree peers whose recv filter
     /// matches `lookup.dest` (ironwood `_sendMulticast`).
-    fn broadcast_lookup(&self, lookup: &PathLookup, from: PublicKey) {
+    pub(super) fn broadcast_lookup(&self, lookup: &PathLookup, from: PublicKey) {
         let hops = {
             let router = self.router.read();
             router.multicast_peers_for(&from, &lookup.dest)
         };
+        trace!(peers = hops.len(), "Forwarding path lookup");
         for peer in hops {
             if let Some(tx) = self.sender(&peer) {
                 delivery::best_effort(&tx, peer, lookup);
@@ -185,8 +188,8 @@ impl RoutingRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Core;
     use std::sync::Arc;
-    use yggdrasil::Core;
     use yggdrasil_routing::{RoutingBloom, WireBloom};
     use yggdrasil_types::PrivateKey;
     use yggdrasil_wire::{WireDecode, WireEncode, WirePacketType};
@@ -203,6 +206,47 @@ mod tests {
         let mut bloom = RoutingBloom::new();
         bloom.add_key(key);
         encode_bloom(&bloom)
+    }
+
+    #[tokio::test]
+    async fn first_matching_peer_filter_releases_a_waiting_return_packet_once() {
+        let node = || {
+            RoutingRuntime::new(Arc::new(
+                Core::with_private_key(PrivateKey::generate()).unwrap(),
+            ))
+        };
+        let (local, remote) = (node(), node());
+        let me = *local.core.public_key();
+        let peer = *remote.core.public_key();
+        let (tx, mut rx) = mpsc::channel(16);
+        local.register_peer(peer, 1, 0, tx).await;
+        while rx.try_recv().is_ok() {}
+        local.router.write().set_on_tree(&peer, true);
+        let filter = encode_bloom_with_key(&local.router.read().transform_key(&peer));
+        local.send_session_payload(peer, vec![1]);
+        assert_eq!(rx.try_recv().unwrap().packet_type, WirePacketType::Traffic);
+
+        // A peer using path discovery for all outgoing packets has already
+        // queued the reply, but its original lookup had no matching links.
+        let reply = Traffic::new(peer, me, vec![2]);
+        remote
+            .router
+            .write()
+            .begin_path_lookup(me, Some(reply.clone()))
+            .unwrap();
+        local.handle_inbound_bloom(peer, 1, filter.clone()).await;
+        let packet = rx.try_recv().unwrap();
+        assert_eq!(packet.packet_type, WirePacketType::ProtoPathNotify);
+        let notify = PathNotify::wire_decode(&mut packet.payload.as_slice()).unwrap();
+        assert!(notify.check());
+        assert_eq!(
+            (notify.source, notify.dest, notify.watermark),
+            (me, peer, 1)
+        );
+        let released = remote.router.write().handle_path_notify(&notify);
+        assert_eq!(released.as_deref(), Some(&reply));
+        local.handle_inbound_bloom(peer, 1, filter).await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -29,7 +29,9 @@ pub use crate::metrics::LinkMetrics;
 pub use server::LinksListenerFactory;
 pub use snapshot::LinkSummary;
 use uri::PeerUri;
-pub use uri::{LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options};
+pub use uri::{
+    LinkUriOptions, MINIMUM_BACKOFF, parse_link_uri_options, validate_listen_uri, validate_peer_uri,
+};
 
 use crate::LinkError;
 use crate::peer_handler::{OutgoingPacket, PeerEvent};

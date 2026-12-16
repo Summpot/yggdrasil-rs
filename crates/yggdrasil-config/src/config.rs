@@ -256,9 +256,8 @@ impl NodeConfig {
 
     /// Post-process the configuration after parsing.
     fn postprocess(&mut self) -> Result<(), ConfigError> {
-        if let Some(path) = &self.private_key_path {
-            let key = crate::key_file::load(path)?;
-            self.private_key = Some(hex::encode(key.as_bytes()));
+        if let Some(path) = self.private_key_path.clone() {
+            self.load_private_key(&path)?;
         } else if let Some(value) = self.private_key.as_deref().filter(|s| !s.is_empty()) {
             decode_inline_key(value, |_| "invalid private key length".into())?;
         } else {

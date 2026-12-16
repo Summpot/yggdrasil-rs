@@ -17,6 +17,15 @@ const HEADER: &[u8; 16] = &[
 const DER_SIZE: usize = HEADER.len() + PRIVATE_SEED_SIZE;
 
 impl NodeConfig {
+    /// Load a PKCS#8 key using the same decoder as the PrivateKeyPath setting.
+    /// Install it only after a successful read and decode.
+    pub fn load_private_key(&mut self, path: &Path) -> Result<(), ConfigError> {
+        let key = load(path)?;
+        self.private_key = Some(hex::encode(key.as_bytes()));
+        self.private_key_path = Some(path.to_owned());
+        Ok(())
+    }
+
     /// Export the configured seed in the original 64-column PKCS#8 PEM format.
     pub fn private_key_pem(&self) -> Result<String, ConfigError> {
         let key = self.get_private_key()?;

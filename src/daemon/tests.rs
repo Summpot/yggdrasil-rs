@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 use tokio::net::TcpListener;
 
 #[tokio::test]
@@ -38,39 +39,13 @@ async fn shutdown_and_signal_errors_both_release_the_admin_port() {
 }
 
 #[tokio::test]
-async fn stopping_links_and_dropping_the_owners_releases_all_runtime_state() {
-    let config = NodeConfig::generate();
-    let core = Arc::new(Core::new(&config).unwrap());
-    let routing = Arc::new(RoutingRuntime::new(Arc::clone(&core)));
-    let mut tasks = JoinSet::new();
-    let (links, incoming) = peers::start(&mut tasks, &config, Arc::clone(&routing), vec![])
-        .await
-        .unwrap();
-    let core_ref = Arc::downgrade(&core);
-    let routing_ref = Arc::downgrade(&routing);
-    let links_ref = Arc::downgrade(&links);
-    links.stop();
-    drop((core, routing, links, incoming));
-    tasks.shutdown().await;
-    assert!(
-        links_ref.upgrade().is_none(),
-        "event receiver retained the sender"
-    );
-    assert!(
-        routing_ref.upgrade().is_none(),
-        "maintenance or session callback retained routing"
-    );
-    assert!(core_ref.upgrade().is_none(), "routing retained core");
-}
-
-#[test]
-fn admin_debug_callbacks_do_not_retain_their_core() {
-    let core = Arc::new(Core::new(&NodeConfig::generate()).unwrap());
-    let routing = Arc::new(RoutingRuntime::new(Arc::clone(&core)));
-    let admin = yggdrasil::AdminServer::new("none", Arc::clone(&core));
-    admin::attach(&admin, &routing, None);
-    let core_ref = Arc::downgrade(&core);
-    drop((admin, routing, core));
+async fn admin_debug_callbacks_do_not_retain_their_core() {
+    let (node, _) = Node::start(&NodeConfig::generate()).await.unwrap();
+    let admin = yggdrasil::AdminServer::new("none", node.core().clone());
+    admin::attach(&admin, &node);
+    let core_ref = Arc::downgrade(node.core());
+    drop(admin);
+    node.shutdown().await;
     assert!(core_ref.upgrade().is_none());
 }
 
@@ -84,19 +59,12 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
         ..NodeConfig::generate()
     };
     let (ca, cb) = (config("alice"), config("bob"));
-    let alice = Arc::new(Core::new(&ca).unwrap());
-    let bob = Arc::new(Core::new(&cb).unwrap());
-    let a = Arc::new(RoutingRuntime::new(Arc::clone(&alice)));
-    let b = Arc::new(RoutingRuntime::new(Arc::clone(&bob)));
-    let mut tasks = JoinSet::new();
-    let (outbound, _incoming_a) = peers::start(&mut tasks, &ca, Arc::clone(&a), vec![])
-        .await
-        .unwrap();
-    let (inbound, mut incoming_b) = peers::start(&mut tasks, &cb, Arc::clone(&b), vec![])
-        .await
-        .unwrap();
-    let admin = yggdrasil::AdminServer::new("none", Arc::clone(&bob));
-    admin::attach(&admin, &b, Some(&inbound));
+    let (a, _incoming_a) = Node::start(&ca).await.unwrap();
+    let (b, mut incoming_b) = Node::start(&cb).await.unwrap();
+    let (alice, bob) = (a.core(), b.core());
+    let (outbound, inbound) = (a.links(), b.links());
+    let admin = yggdrasil::AdminServer::new("none", Arc::clone(bob));
+    admin::attach(&admin, &b);
     let port = inbound.listen_uri("tcp://127.0.0.1:0").await.unwrap();
     let uri = format!("tcp://127.0.0.1:{port}");
     tokio::time::timeout(Duration::from_secs(12), async {
@@ -106,7 +74,7 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
             .unwrap();
         assert_eq!(remote, *bob.public_key());
 
-        let ready = |node: &RoutingRuntime| {
+        let ready = |node: &Node| {
             let lock = node.router();
             let router = lock.read();
             router.routing_entry_count() == 2
@@ -122,7 +90,8 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
         raw[7] = 64;
         raw[8..24].copy_from_slice(alice.address().as_bytes());
         raw[24..40].copy_from_slice(bob.address().as_bytes());
-        a.send_ipv6(yggdrasil::Ipv6Packet::parse(&raw).unwrap());
+        a.sender()
+            .send_ipv6(yggdrasil::Ipv6Packet::parse(&raw).unwrap());
         assert_eq!(incoming_b.recv().await.unwrap(), raw);
 
         assert_eq!(
@@ -151,19 +120,15 @@ async fn loopback_peers_exchange_nodeinfo_through_the_live_router() {
             );
         }
         assert!(incoming_b.try_recv().is_err(), "proto packet reached TUN");
-        let port_a = outbound.get_links()[0].info.peer_port;
-        let port_b = inbound.get_links()[0].info.peer_port;
-        assert!(a.is_current(&remote, port_a));
-        assert!(b.is_current(alice.public_key(), port_b));
+        assert!(outbound.has_active_connection(&remote));
+        assert!(inbound.has_active_connection(alice.public_key()));
         assert!(outbound.disconnect(&uri).unwrap());
-        while a.is_current(&remote, port_a) || b.is_current(alice.public_key(), port_b) {
+        while inbound.has_active_connection(alice.public_key()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(!inbound.has_active_connection(alice.public_key()));
     })
     .await
     .expect("peer events did not complete");
-    inbound.stop();
-    outbound.stop();
-    tasks.shutdown().await;
+    a.shutdown().await;
+    b.shutdown().await;
 }

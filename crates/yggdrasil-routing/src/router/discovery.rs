@@ -28,6 +28,39 @@ impl Router {
         })
     }
 
+    /// Retry delivery of the first queued packet after the tree and filters
+    /// have converged. The maintenance pass must not refresh the rumor's
+    /// timestamp, otherwise an unreachable destination would live forever.
+    pub fn pending_path_lookups(&self) -> Vec<PathLookup> {
+        self.lookups_matching(|key, traffic| {
+            traffic.is_some_and(|t| self.should_send_lookup_for(&t.dest, key))
+        })
+    }
+
+    pub(super) fn lookups_matching(
+        &self,
+        matches: impl Fn(&PublicKey, Option<&Traffic>) -> bool,
+    ) -> Vec<PathLookup> {
+        let mut from = None;
+        self.pathfinder
+            .rumors
+            .iter()
+            .filter_map(|(key, rumor)| {
+                let traffic = rumor.traffic.as_deref();
+                if !matches(key, traffic) {
+                    return None;
+                }
+                let path =
+                    from.get_or_insert_with(|| self.get_path(&self.public_key).unwrap_or_default());
+                Some(PathLookup {
+                    source: self.public_key,
+                    dest: traffic.map_or(*key, |t| t.dest),
+                    from: path.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Determine whether we should send a lookup for the given destination
     /// using the configured transform.
     pub fn should_send_lookup(&self, dest: &PublicKey) -> bool {

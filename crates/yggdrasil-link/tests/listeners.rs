@@ -2,8 +2,8 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
 use yggdrasil_link::{LinkError, Links, LinksListenerFactory};
-use yggdrasil_multicast::ListenerFactory;
 use yggdrasil_types::PrivateKey;
+use yggdrasil_types::discovery::ListenerFactory;
 
 fn manager() -> Arc<Links> {
     Arc::new(Links::new(PrivateKey::generate()).0)

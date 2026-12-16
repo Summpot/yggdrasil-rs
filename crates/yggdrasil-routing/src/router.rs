@@ -87,8 +87,8 @@ impl Router {
 
     /// Find a known public key that corresponds to the given Yggdrasil IPv6 address.
     ///
-    /// This checks all known router infos and currently connected peers, returning
-    /// the first key whose derived address matches the provided address.
+    /// A node outside our ancestry may only be known through a verified
+    /// path notification. Keep tree and direct peer precedence on collisions.
     pub fn key_for_address(&self, addr: &Address) -> Option<PublicKey> {
         // Subnet destinations use partial-key discovery in the caller.
         if !addr.is_valid() {
@@ -101,6 +101,7 @@ impl Router {
             .keys()
             .chain(self.peers.iter().map(|(key, _)| key))
             .chain(std::iter::once(&self.public_key))
+            .chain(self.pathfinder.paths.keys())
             .find(|key| addr_for_key(key).as_ref() == Some(addr))
             .copied()
     }

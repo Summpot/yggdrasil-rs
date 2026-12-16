@@ -9,11 +9,13 @@ Each node derives its IPv6 address and a routed `/64` subnet from its Ed25519 pu
 Peers can forward traffic across multiple hops while the endpoints maintain an encrypted
 session. The `yggdrasil` executable runs the daemon, manages configuration and services,
 and queries running nodes. The root package also exports a [Rust library](src/lib.rs).
+For applications that supply their own network stack or need Tokio streams,
+see [Embedding a node](#embedding-a-node).
 
 The implementation targets wire compatibility with [yggdrasil-go](thirdparty/yggdrasil-go/)
 and [Ironwood](thirdparty/ironwood/). The [peering handshake](crates/yggdrasil-link/src/handshake.rs)
 and multicast advertisements require protocol **0.5**. The [packet formats](crates/yggdrasil-wire/src/packet.rs)
-follow Ironwood, and [session payloads](src/proto.rs) use Yggdrasil's traffic and protocol tags.
+follow Ironwood, and [session payloads](crates/yggdrasil-node/src/proto.rs) use Yggdrasil's traffic and protocol tags.
 See the [password compatibility note](#peering-passwords) when connecting to Go nodes.
 
 ## Key features
@@ -45,8 +47,8 @@ executable is on your `PATH`. You can also invoke it by its full path.
 
 ### Build from a checkout
 
-[Cargo.toml](Cargo.toml) declares **Rust 1.85** as the minimum version and uses the
-**2024 edition**. With Rust 1.85 or newer and Cargo, run the following from the repository root.
+[Cargo.toml](Cargo.toml) declares **Rust 1.91** as the minimum version and uses the
+**2024 edition**. With Rust 1.91 or newer and Cargo, run the following from the repository root.
 
 ```sh
 cargo build --locked
@@ -331,7 +333,7 @@ The [CLI](src/admin_commands.rs) accepts `-j`, `--json` on `admin-list` and ever
 | `admin-list` | `list` | Available server commands, arguments and descriptions. |
 | `get-self` | `getself` | Build, IPv6 address, subnet, routing entry count and public key. |
 | `get-peers` | `getpeers` | Direct links, including disconnected persistent peers. `-s`, `--sort` accepts `default`, `cost` or `uptime`. JSON includes counters, rates and any recorded `last_error`. |
-| `get-node-info [KEY]` | `getnodeinfo` | Local metadata if omitted, or remote metadata by hex public key. A remote query waits up to [six seconds](src/nodeinfo.rs). |
+| `get-node-info [KEY]` | `getnodeinfo` | Local metadata if omitted, or remote metadata by hex public key. A remote query waits up to [six seconds](crates/yggdrasil-node/src/nodeinfo.rs). |
 | `get-tree` | `gettree` | Known spanning tree entries and parents. |
 | `get-paths` | `getpaths` | Established paths. |
 | `get-sessions` | `getsessions` | Traffic sessions, uptime and byte counts. |
@@ -449,14 +451,63 @@ The health check runs `get-self` against `unix:///var/run/yggdrasil.sock` every
 matching URI in the container. This variable selects the health probe's destination
 only. Disabling the admin socket prevents this check from succeeding.
 
+## Embedding a node
+
+Choose the crate by the I/O your application needs. Neither embedded crate
+opens a TUN, configures host routes, starts multicast discovery, installs signal
+handlers or serves an admin socket.
+
+- [`yggdrasil-node`](crates/yggdrasil-node/) exposes encrypted routing and IPv6
+  packets. `Node::start(&config)` returns the node and a bounded packet receiver.
+  Obtain a sender with `node.sender()` and submit a checked `Ipv6Packet` with
+  `send_ipv6`. Packet delivery is best effort. Dropping the receiver leaves
+  transit forwarding active.
+- [`yggdrasil-tcp`](crates/yggdrasil-tcp/) adds a userspace IPv6 TCP stack.
+  It exposes listeners and Tokio `AsyncRead` and `AsyncWrite` streams. All
+  sockets on a network share its identity, routes and background task.
+
+For example, this function accepts one connection on the node's virtual
+port 7000 and sends a greeting. Configure a reachable peer or link listener
+in `config` first.
+
+```rust
+use tokio::io::AsyncWriteExt;
+use yggdrasil_tcp::{Network, NodeConfig};
+
+async fn greet(config: &NodeConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let network = Network::start(config).await?;
+    let listener = network.listen(7000)?;
+    println!("virtual endpoint {}", listener.local_addr());
+    let mut stream = listener.accept().await?;
+    stream.write_all(b"hello\n").await?;
+    stream.shutdown().await?;
+    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+    network.shutdown().await;
+    Ok(())
+}
+```
+
+Dial from another node with `network.connect(peer).await`, where `peer` is a
+`SocketAddr` containing the remote node's IPv6 address and a nonzero port.
+The socket API has no host TCP fallback. Dropping a pending dial cancels it.
+Keep the network alive until the streams are finished. Explicit `shutdown`
+also waits for the local tasks to exit. Peering URI validation and listener
+binding happen during startup. A valid outbound peer can still be reconnecting
+or discovering routes when startup completes.
+
+Run `cargo test --locked -p yggdrasil-tcp` for loopback examples covering
+concurrent streams, half-close, cancellation, port reuse and a three-node mesh.
+
 ## Workspace architecture
 
-The [Cargo workspace](Cargo.toml) contains the root package and ten member crates.
+The [Cargo workspace](Cargo.toml) contains the root package and twelve member crates.
 
 | Package | Responsibility |
 | --- | --- |
-| [`yggdrasil`](src/) | `Core` library, daemon and routing integration, CLI, admin client and server, service management. |
-| [`yggdrasil-types`](crates/yggdrasil-types/) | Key and signature types, peer ports, size constants and errors. |
+| [`yggdrasil`](src/) | Daemon, CLI, admin client and server, service management and compatibility re-exports. |
+| [`yggdrasil-node`](crates/yggdrasil-node/) | Core, peering lifecycle, node information, encrypted routing and IPv6 packet I/O. |
+| [`yggdrasil-tcp`](crates/yggdrasil-tcp/) | Userspace TCP stack, asynchronous listeners and streams. |
+| [`yggdrasil-types`](crates/yggdrasil-types/) | Key and signature types, peer ports, discovery contracts, size constants and errors. |
 | [`yggdrasil-address`](crates/yggdrasil-address/) | IPv6 address and subnet derivation from public keys. |
 | [`yggdrasil-wire`](crates/yggdrasil-wire/) | Packet encoding, framing, protocol tags and peering digests. |
 | [`yggdrasil-crypto`](crates/yggdrasil-crypto/) | Ed25519 to X25519 key conversion and NaCl box encryption. |

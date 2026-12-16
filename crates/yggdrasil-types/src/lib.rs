@@ -3,6 +3,7 @@
 //! This crate provides the fundamental types used throughout the Yggdrasil network
 //! implementation, including cryptographic key types, addresses, and error types.
 
+pub mod discovery;
 mod error;
 mod keys;
 

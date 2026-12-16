@@ -105,6 +105,11 @@ impl SessionManager {
         }
     }
 
+    /// Whether an outbound handshake is waiting for a reply from this peer.
+    pub fn is_pending(&self, peer: &PublicKey) -> bool {
+        matches!(self.peers.read().get(peer), Some(PeerSession::Pending(_)))
+    }
+
     /// Get or create a session from an init message.
     pub fn session_for_init(
         &self,
@@ -159,7 +164,7 @@ impl SessionManager {
         &self,
         key: &PublicKey,
         init: &SessionInit,
-        on_accept: impl Fn(&SessionInfo, Option<Vec<u8>>) -> HandleResult,
+        on_accept: impl Fn(&SessionInfo, Option<Vec<u8>>, bool) -> HandleResult,
     ) -> HandleResult {
         // Zero cannot advance any unsigned sequence. Reject before taking a
         // pending message or installing a session with a wrapped predecessor.
@@ -168,14 +173,14 @@ impl SessionManager {
         }
         // Init and Ack authenticate the same update. Only an accepted
         // sequence can release data or trigger a reply.
-        let update = |info: &mut SessionInfo, buffer: Option<SessionBuffer>| {
+        let update = |info: &mut SessionInfo, data, fresh_keys| {
             if !info.handle_init(init) {
                 return HandleResult::Ignored;
             }
-            on_accept(info, buffer.and_then(|buf| buf.data))
+            on_accept(info, data, fresh_keys)
         };
         loop {
-            if let Some(result) = self.with_active(key, |info| update(info, None)) {
+            if let Some(result) = self.with_active(key, |info| update(info, None, false)) {
                 return result;
             }
             let mut peers = self.peers.write();
@@ -185,7 +190,12 @@ impl SessionManager {
             // Finish the first update under the map lock. No one can hold
             // this new session yet, and a competing Ack cannot steal its data.
             let (session, buffer) = Self::promote(&mut peers, key, init);
-            return update(&mut session.write(), buffer);
+            let fresh_keys = buffer.is_none();
+            return update(
+                &mut session.write(),
+                buffer.and_then(|buf| buf.data),
+                fresh_keys,
+            );
         }
     }
 

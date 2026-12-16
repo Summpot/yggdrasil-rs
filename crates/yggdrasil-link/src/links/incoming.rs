@@ -13,6 +13,7 @@ use tracing::{debug, info, warn};
 
 use super::admission::{Admission, Peer, background_setup};
 use super::server::{Binding, ListenerName};
+use super::uri::ListenUri;
 use super::{LinkType, Links, PeerUri};
 use crate::LinkError;
 use crate::quic::{accept_stream, create_server_endpoint};
@@ -59,10 +60,9 @@ impl Links {
 
     /// Validate options before binding. The original URI is an alias for the bound socket.
     pub async fn listen_uri(self: &Arc<Self>, uri: &str) -> Result<u16, LinkError> {
-        let endpoint = PeerUri::parse(uri)?;
-        let protocol = endpoint.scheme()?.to_ascii_lowercase();
-        match protocol.as_str() {
-            "tcp" | "tls" | "ws" | "wss" => {
+        match ListenUri::parse(uri)? {
+            ListenUri::Stream(endpoint) => {
+                let protocol = endpoint.url.scheme().to_owned();
                 let admission = self.task_admission()?;
                 let addr = endpoint.resolve().await?;
                 // TLS listeners have always advertised zero, including multicast.
@@ -81,13 +81,9 @@ impl Links {
                 )
                 .await
             }
-            "quic" => self.listen_quic(endpoint).await,
+            ListenUri::Quic(endpoint) => self.listen_quic(endpoint).await,
             #[cfg(unix)]
-            "unix" => self.listen_unix(endpoint),
-            "socks" | "sockstls" => Err(LinkError::Protocol("SOCKS listener not supported".into())),
-            other => Err(LinkError::Protocol(format!(
-                "unsupported protocol: {other}"
-            ))),
+            ListenUri::Unix(endpoint) => self.listen_unix(endpoint),
         }
     }
 

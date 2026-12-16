@@ -6,52 +6,17 @@ use std::{
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
-use yggdrasil::NodeConfig;
-use yggdrasil_link::{Links, PeerConnectedEvent, PeerEvent, link::endpoint_for_log};
+use yggdrasil_link::{Links, PeerConnectedEvent, PeerEvent};
 use yggdrasil_types::{PeerPort, PublicKey};
 
-/// Start the links manager for peer connections.
-pub(super) async fn start(
+/// These tasks hold the routing state, but never own the links manager.
+pub(super) fn run(
     tasks: &mut JoinSet<()>,
-    config: &NodeConfig,
+    links: &Arc<Links>,
+    event_rx: mpsc::UnboundedReceiver<PeerConnectedEvent>,
     routing: Arc<RoutingRuntime>,
-    allowed_keys: Vec<PublicKey>,
-) -> Option<(Arc<Links>, mpsc::UnboundedReceiver<Vec<u8>>)> {
-    let private_key = routing.core().private_key().clone();
-    let (links, event_rx) = Links::new(private_key);
-    let links = Arc::new(links);
-
-    // Start the links manager
-    if let Err(e) = links.start().await {
-        tracing::warn!(error = %e, "Failed to start links manager");
-        return None;
-    }
-
-    links.set_allowed_keys(allowed_keys);
-
-    tracing::info!("Links manager started");
-
-    for uri in &config.listen {
-        match links.listen_uri(uri).await {
-            Ok(port) => {
-                tracing::info!(uri = %endpoint_for_log(uri), port, "Listener started");
-            }
-            Err(e) => {
-                tracing::warn!(uri = %endpoint_for_log(uri), error = %e, "Failed to start listener");
-            }
-        }
-    }
-
-    for uri in &config.peers {
-        links.spawn_persistent_peer(uri.clone(), String::new());
-    }
-
-    for (sintf, peers) in &config.interface_peers {
-        for uri in peers {
-            links.spawn_persistent_peer(uri.clone(), sintf.clone());
-        }
-    }
-
+    incoming_tx: mpsc::Sender<Vec<u8>>,
+) {
     let for_session = Arc::downgrade(&routing);
     routing
         .core()
@@ -70,21 +35,19 @@ pub(super) async fn start(
         }
     });
 
-    let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
     tasks.spawn(accept_peers(
         event_rx,
-        Arc::downgrade(&links),
+        Arc::downgrade(links),
         routing,
         incoming_tx,
     ));
-    Some((links, incoming_rx))
 }
 
 async fn accept_peers(
     mut events: mpsc::UnboundedReceiver<PeerConnectedEvent>,
     links: Weak<Links>,
     routing: Arc<RoutingRuntime>,
-    incoming: mpsc::UnboundedSender<Vec<u8>>,
+    incoming: mpsc::Sender<Vec<u8>>,
 ) {
     let mut peers = JoinSet::new();
     loop {
@@ -128,7 +91,7 @@ async fn serve_peer(
     mut events: mpsc::UnboundedReceiver<PeerEvent>,
     links: Weak<Links>,
     routing: Arc<RoutingRuntime>,
-    incoming: mpsc::UnboundedSender<Vec<u8>>,
+    incoming: mpsc::Sender<Vec<u8>>,
 ) {
     let mut disconnect_error = None;
     while let Some(event) = events.recv().await {
@@ -171,7 +134,7 @@ async fn serve_peer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use yggdrasil::Core;
+    use crate::Core;
     use yggdrasil_types::PrivateKey;
 
     #[tokio::test]
@@ -182,7 +145,7 @@ mod tests {
         let (outgoing, _rx) = mpsc::channel(16);
         routing.register_peer(key, 3, 0, outgoing).await;
         let (tx, events) = mpsc::unbounded_channel();
-        let (tun, _packets) = mpsc::unbounded_channel();
+        let (tun, _packets) = mpsc::channel(1);
         drop(tx);
         serve_peer(key, 3, events, Weak::new(), Arc::clone(&routing), tun).await;
         assert!(!routing.is_current(&key, 3));

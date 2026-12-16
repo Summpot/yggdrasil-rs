@@ -8,6 +8,7 @@ rust-version.workspace = true
 description = "Core types for the Yggdrasil network"
 
 [dependencies]
+async-trait.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
 ed25519-dalek.workspace = true

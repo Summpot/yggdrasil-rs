@@ -19,4 +19,6 @@ thiserror.workspace = true
 parking_lot.workspace = true
 hex.workspace = true
 rand.workspace = true
+
+[dev-dependencies]
 async-trait.workspace = true

@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio::net::TcpStream;
-use yggdrasil_multicast::PeerDiscoveredEvent;
 use yggdrasil_types::PublicKey;
+use yggdrasil_types::discovery::PeerDiscoveredEvent;
 
 use super::admission::{Admission, Peer, background_setup};
 use super::{LinkType, Links, PeerUri};

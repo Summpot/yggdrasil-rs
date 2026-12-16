@@ -78,6 +78,70 @@ fn pending_messages_replace_each_other_then_promote_once() {
 }
 
 #[test]
+fn restarted_peer_recovers_from_a_stateless_challenge_on_the_same_identity() {
+    let a = PrivateKey::generate();
+    let b = PrivateKey::generate();
+    let (alice, bob) = (a.public_key(), b.public_key());
+    let client = SessionManager::new(a);
+    let server = SessionManager::new(b.clone());
+    let WriteResult::NeedInit { init, .. } = client.write_to(bob, vec![1]) else {
+        panic!("expected a new handshake")
+    };
+    let frame = client.encrypt_init(&bob, &init).unwrap();
+    let HandleResult::SendAck { ack, .. } = server.handle_data(&alice, &frame) else {
+        panic!("missing initial acknowledgement")
+    };
+    let frame = server.encrypt_ack(&alice, &ack).unwrap();
+    assert!(matches!(
+        client.handle_data(&bob, &frame),
+        HandleResult::SendBuffered { .. }
+    ));
+
+    drop(server);
+    let server = SessionManager::new(b);
+    let WriteResult::Send { data } = client.write_to(bob, vec![2]) else {
+        panic!("expected the client to retain its session")
+    };
+    let HandleResult::SendInit { init, .. } = server.handle_data(&alice, &data) else {
+        panic!("missing stateless challenge")
+    };
+    assert!(server.get_session(&alice).is_none());
+    let frame = server.encrypt_init(&alice, &init).unwrap();
+    let HandleResult::SendAck { ack, .. } = client.handle_data(&bob, &frame) else {
+        panic!("missing challenge reply")
+    };
+    let frame = client.encrypt_ack(&bob, &ack).unwrap();
+    let HandleResult::SendAck {
+        ack,
+        buffered_data: None,
+        ..
+    } = server.handle_data(&alice, &frame)
+    else {
+        panic!("the restarted peer must advertise its retained session keys")
+    };
+    assert!(matches!(
+        server.handle_data(&alice, &frame),
+        HandleResult::Ignored
+    ));
+    let frame = server.encrypt_ack(&alice, &ack).unwrap();
+    assert!(matches!(
+        client.handle_data(&bob, &frame),
+        HandleResult::Ignored
+    ));
+    for (sender, receiver, from, to) in [
+        (&client, &server, alice, bob),
+        (&server, &client, bob, alice),
+    ] {
+        let WriteResult::Send { data } = sender.write_to(to, vec![3]) else {
+            panic!("missing recovered session")
+        };
+        assert!(
+            matches!(receiver.handle_data(&from, &data), HandleResult::Received { payload } if payload == [3])
+        );
+    }
+}
+
+#[test]
 fn wrong_group_does_not_establish_or_consume_a_pending_session() {
     let a = PrivateKey::generate();
     let b = PrivateKey::generate();

@@ -20,13 +20,29 @@ impl Router {
 
     /// Apply an inbound `ProtoBloomFilter` payload from `from`.
     pub fn handle_inbound_bloom(&mut self, from: &PublicKey, data: &[u8]) -> Result<(), WireError> {
+        self.update_peer_filter(from, data).map(|_| ())
+    }
+
+    /// Offer outstanding probes to a peer only when its new filter starts
+    /// matching them. This covers startup before the first tree update.
+    pub fn update_peer_filter(
+        &mut self,
+        from: &PublicKey,
+        data: &[u8],
+    ) -> Result<Vec<yggdrasil_wire::PathLookup>, WireError> {
         let mut slice = data;
         let bloom = RoutingBloom::decode_from(&mut slice)?;
         if !slice.is_empty() {
             return Err(WireError::Decode);
         }
+        let probes = match self.blooms.get(from) {
+            Some(peer) if peer.on_tree && peer.recv != bloom => {
+                self.lookups_matching(|key, _| !peer.recv.test(key) && bloom.test(key))
+            }
+            _ => Vec::new(),
+        };
         self.blooms.handle_bloom(from, bloom);
-        Ok(())
+        Ok(probes)
     }
 
     /// Take encoded blooms that should be sent as `ProtoBloomFilter`.
@@ -99,9 +115,16 @@ mod tests {
             .wire_encode(&mut encoded)
             .unwrap();
 
-        router
-            .handle_inbound_bloom(&peer, &encoded)
-            .expect("inbound bloom");
+        router.begin_path_lookup(dest, None).unwrap();
+        let probes = router.update_peer_filter(&peer, &encoded).unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].dest, dest);
+        assert!(
+            router
+                .update_peer_filter(&peer, &encoded)
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             router.recv_bloom_test(&peer, &dest),
             "decoded inbound bloom must make test true for that key"

@@ -52,6 +52,72 @@ pub fn parse_link_uri_options(uri: &str) -> Result<LinkUriOptions, LinkError> {
     options_from_url(&parse_url(uri)?)
 }
 
+/// Validate a persistent destination before starting its asynchronous retries.
+/// Hostnames are resolved by the dialer on each connection attempt.
+pub fn validate_peer_uri(uri: &str) -> Result<(), LinkError> {
+    let peer = PeerUri::parse(uri)?;
+    match peer.scheme()? {
+        "tcp" | "tls" | "ws" | "wss" | "quic" => {
+            if !peer.url.has_host() || peer.url.port_or_known_default().unwrap_or(0) == 0 {
+                return Err(LinkError::Protocol(
+                    "expected a peer host and nonzero port".into(),
+                ));
+            }
+        }
+        "socks" | "sockstls" => {
+            crate::socks::parse_socks_url(&peer.url)?;
+        }
+        #[cfg(unix)]
+        "unix" => {
+            peer.unix_path()?;
+        }
+        _ => return Err(LinkError::Protocol("unsupported peer protocol".into())),
+    }
+    Ok(())
+}
+
+/// Check listener syntax and options without resolving names or binding sockets.
+pub fn validate_listen_uri(uri: &str) -> Result<(), LinkError> {
+    ListenUri::parse(uri).map(drop)
+}
+
+pub(super) enum ListenUri {
+    Stream(PeerUri),
+    Quic(PeerUri),
+    #[cfg(unix)]
+    Unix(PeerUri),
+}
+
+impl ListenUri {
+    pub(super) fn parse(uri: &str) -> Result<Self, LinkError> {
+        let endpoint = PeerUri::parse(uri)?;
+        // The URL parser normalizes scheme case. Check the original separator
+        // as well, just as we do for outbound peers.
+        endpoint.scheme()?;
+        match endpoint.url.scheme() {
+            "tcp" | "tls" | "ws" | "wss" | "quic" => {
+                if !endpoint.url.has_host() {
+                    return Err(LinkError::Protocol("URI missing host".into()));
+                }
+                if endpoint.url.scheme() == "quic" {
+                    Ok(Self::Quic(endpoint))
+                } else {
+                    Ok(Self::Stream(endpoint))
+                }
+            }
+            #[cfg(unix)]
+            "unix" => {
+                endpoint.unix_path()?;
+                Ok(Self::Unix(endpoint))
+            }
+            "socks" | "sockstls" => Err(LinkError::Protocol("SOCKS listener not supported".into())),
+            other => Err(LinkError::Protocol(format!(
+                "unsupported protocol: {other}"
+            ))),
+        }
+    }
+}
+
 fn parse_url(uri: &str) -> Result<Url, LinkError> {
     Url::parse(uri).map_err(|e| LinkError::Protocol(e.to_string()))
 }
@@ -164,7 +230,10 @@ impl PeerUri {
             .url
             .host_str()
             .ok_or_else(|| LinkError::Protocol("URI missing host".into()))?;
-        Ok(format!("{host}:{}", self.url.port().unwrap_or(0)))
+        Ok(format!(
+            "{host}:{}",
+            self.url.port_or_known_default().unwrap_or(0)
+        ))
     }
 
     // Resolve afresh on each attempt, including reconnects after a DNS change.
@@ -223,6 +292,17 @@ fn parse_go_duration(value: &str) -> Result<Duration, LinkError> {
 mod tests {
     use super::*;
     use yggdrasil_types::PrivateKey;
+
+    #[test]
+    fn peer_and_listener_validation_do_not_bind_or_resolve() {
+        assert!(validate_peer_uri("tls://example.invalid:9000").is_ok());
+        assert!(validate_peer_uri("wss://example.invalid/peer").is_ok());
+        assert!(validate_peer_uri("tls://example.invalid:0").is_err());
+        assert!(validate_listen_uri("TLS://example.invalid:0").is_ok());
+        assert!(validate_listen_uri("socks://example.invalid:8000").is_err());
+        assert!(validate_listen_uri("tcp:///no-host").is_err());
+        assert!(validate_listen_uri("quic://[::]:0?priority=999").is_err());
+    }
 
     #[test]
     fn test_parse_link_uri_options() {

@@ -8,7 +8,6 @@ mod cli;
 mod compat;
 mod config_commands;
 mod daemon;
-mod routing;
 mod service;
 
 use std::path::PathBuf;

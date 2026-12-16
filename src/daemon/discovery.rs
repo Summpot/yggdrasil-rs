@@ -15,7 +15,7 @@ pub(super) async fn start(
     tasks: &mut JoinSet<()>,
     config: &NodeConfig,
     core: &Arc<Core>,
-    links: Option<&Arc<Links>>,
+    links: &Arc<Links>,
 ) -> Option<Arc<Multicast>> {
     // Build multicast config from node config
     let mut interfaces = Vec::new();
@@ -46,10 +46,8 @@ pub(super) async fn start(
     let multicast = Arc::new(multicast);
 
     // Set the listener factory so multicast can create TLS listeners on-demand
-    if let Some(links) = links {
-        let factory = LinksListenerFactory::new(Arc::clone(links));
-        multicast.set_listener_factory(Arc::new(factory));
-    }
+    let factory = LinksListenerFactory::new(Arc::clone(links));
+    multicast.set_listener_factory(Arc::new(factory));
 
     // Start the multicast module
     if let Err(e) = multicast.clone().start().await {
@@ -59,9 +57,7 @@ pub(super) async fn start(
 
     tracing::info!("Multicast module started");
 
-    if let Some(links) = links {
-        tasks.spawn(connect_discovered(Arc::downgrade(links), peer_rx));
-    }
+    tasks.spawn(connect_discovered(Arc::downgrade(links), peer_rx));
     Some(multicast)
 }
 

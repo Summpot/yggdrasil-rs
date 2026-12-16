@@ -7,9 +7,9 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::debug;
 use yggdrasil_link::OutgoingPacket;
-use yggdrasil_routing::Router;
+use yggdrasil_routing::{Pathfinder, Router};
 use yggdrasil_types::{PeerPort, PublicKey};
-use yggdrasil_wire::{RouterAnnounce, RouterSigReq, RouterSigRes};
+use yggdrasil_wire::{PathNotify, RouterAnnounce, RouterSigReq, RouterSigRes};
 
 use super::{
     RoutingRuntime,
@@ -109,13 +109,51 @@ impl RoutingRuntime {
     }
 
     pub async fn handle_inbound_bloom(&self, from: PublicKey, port: PeerPort, data: Vec<u8>) {
-        self.update_peer(from, port, |router| {
-            if let Err(e) = router.handle_inbound_bloom(&from, &data) {
-                debug!(from = %hex::encode(&from.as_bytes()[..8]), error = %e, "Invalid bloom filter");
+        let mut ready = None;
+        let pending = self.core.sessions().is_pending(&from);
+        self.update_router(|router, peers| {
+            let Some(peer) = peers.get(&from).filter(|peer| peer.port == port) else {
                 return false;
+            };
+            let needs_path = pending && !router.bloom_should_forward(&from, &from);
+            match router.update_peer_filter(&from, &data) {
+                Ok(probes) => {
+                    // A direct Init may reach a peer before its first bloom
+                    // exchange. Ironwood then holds the ACK for a signed return
+                    // path, even though we are neighbors. Offer that path once
+                    // when the peer first advertises reachability.
+                    let path = if needs_path && router.bloom_should_forward(&from, &from) {
+                        router.get_path(self.core.public_key())
+                    } else {
+                        None
+                    };
+                    if path.is_some() || !probes.is_empty() {
+                        ready = Some((peer.tx.clone(), probes, path));
+                    }
+                    true
+                }
+                Err(e) => {
+                    debug!(from = %hex::encode(&from.as_bytes()[..8]), error = %e, "Invalid bloom filter");
+                    false
+                }
             }
-            true
-        }).await;
+        })
+        .await;
+        if let Some((tx, probes, path)) = ready {
+            if let Some(path) = path {
+                let notify = PathNotify {
+                    source: *self.core.public_key(),
+                    dest: from,
+                    path: Vec::new(),
+                    watermark: 1,
+                    info: Pathfinder::signed_info(path, self.core.private_key()),
+                };
+                super::delivery::best_effort(&tx, from, &notify);
+            }
+            for probe in probes {
+                super::delivery::best_effort(&tx, from, &probe);
+            }
+        }
     }
 
     pub async fn maintenance_tick(&self) {
@@ -124,6 +162,10 @@ impl RoutingRuntime {
             true
         })
         .await;
+        let pending = self.router.read().pending_path_lookups();
+        for lookup in pending {
+            self.broadcast_lookup(&lookup, *self.core.public_key());
+        }
     }
 
     async fn update_peer(
@@ -173,8 +215,8 @@ fn bind<T>(peers: &Peers, messages: Vec<(PublicKey, T)>) -> Vec<Targeted<T>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Core;
     use std::sync::Arc;
-    use yggdrasil::Core;
     use yggdrasil_types::PrivateKey;
     use yggdrasil_wire::WirePacketType;
 

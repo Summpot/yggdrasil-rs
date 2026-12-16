@@ -289,7 +289,7 @@ impl LinksListenerFactory {
 }
 
 #[async_trait]
-impl yggdrasil_multicast::ListenerFactory for LinksListenerFactory {
+impl yggdrasil_types::discovery::ListenerFactory for LinksListenerFactory {
     async fn listen(
         &self,
         addr: SocketAddrV6,

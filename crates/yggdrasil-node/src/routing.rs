@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
+use crate::proto::wrap_session_traffic;
+use crate::{Core, Ipv6Packet};
 use parking_lot::RwLock;
-use tracing::{trace, warn};
-use yggdrasil::proto::wrap_session_traffic;
-use yggdrasil::{Core, Ipv6Packet};
+use tracing::{debug, trace};
 use yggdrasil_routing::{Router, RouterCallbacks, RouterConfig};
 use yggdrasil_types::PublicKey;
 
@@ -14,7 +14,7 @@ mod flow_tests;
 mod paths;
 mod session;
 
-/// Router callbacks used by the main crate to configure bloom transforms.
+/// Derive the lookup key shared by a node and its routed subnet.
 struct RoutingCallbacks;
 
 impl RouterCallbacks for RoutingCallbacks {
@@ -59,7 +59,7 @@ impl RoutingRuntime {
         &self.core
     }
 
-    /// Forward an IPv6 packet checked at the TUN boundary.
+    /// Route a packet submitted by a TUN or a userspace IP stack.
     pub fn send_ipv6(&self, packet: Ipv6Packet<'_>) {
         let dest_addr = packet.destination();
         let dest_ygg_addr = yggdrasil_address::Address::from_bytes(dest_addr.octets());
@@ -80,7 +80,7 @@ impl RoutingRuntime {
                 // destination address. This mirrors the Go implementation's
                 // SendLookup path when we don't yet know the full public key.
                 let partial = dest_ygg_addr.get_key();
-                warn!(dst = %dest_addr, "No known public key for destination address, initiating lookup");
+                debug!(dst = %dest_addr, "Looking up destination public key");
                 self.initiate_path_lookup(partial, None);
                 return;
             }

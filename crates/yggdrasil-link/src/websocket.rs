@@ -64,8 +64,8 @@ impl WebSocketLink {
         let stream = ws_stream.get_ref();
         let (remote_addr, local_addr) = match stream {
             MaybeTlsStream::Plain(tcp) => (tcp.peer_addr()?, tcp.local_addr()?),
-            MaybeTlsStream::NativeTls(tls) => {
-                let tcp = tls.get_ref().get_ref().get_ref();
+            MaybeTlsStream::Rustls(tls) => {
+                let tcp = tls.get_ref().0;
                 (tcp.peer_addr()?, tcp.local_addr()?)
             }
             _ => return Err(LinkError::Protocol("unsupported TLS backend".to_string())),
